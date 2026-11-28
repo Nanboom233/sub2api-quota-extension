@@ -21,6 +21,32 @@ import (
 	"github.com/stretchr/testify/require"
 )
 
+func TestUpstreamQuotaProviderDependencies(t *testing.T) {
+	opsService := &OpsService{}
+	httpUpstream := &quotaHTTPFixture{}
+	cfg := &config.Config{}
+	service := ProvideAccountUsageService(
+		nil,
+		nil,
+		nil,
+		nil,
+		nil,
+		nil,
+		nil,
+		nil,
+		nil,
+		nil,
+		nil,
+		nil,
+		opsService,
+		httpUpstream,
+		cfg,
+	)
+	require.Same(t, opsService, service.opsMonitoring)
+	require.Same(t, httpUpstream, service.upstreamHTTP)
+	require.Same(t, cfg, service.upstreamConfig)
+}
+
 func TestUpstreamQuotaNativeMapping(t *testing.T) {
 	now := time.Date(2026, 10, 26, 0, 0, 0, 0, time.UTC)
 	for _, tc := range []struct {

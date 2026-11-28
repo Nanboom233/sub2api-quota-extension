@@ -2,6 +2,7 @@ import { beforeEach, describe, expect, it, vi } from 'vitest'
 import { flushPromises, mount } from '@vue/test-utils'
 import AccountUsageCell from '@/components/account/AccountUsageCell.vue'
 import UsageProgressBar from '@/components/account/UsageProgressBar.vue'
+import { buildAccountUsageRefreshKey } from '@/utils/accountUsageRefresh'
 import { formatDateTimeToMinute } from '@/utils/format'
 import type { Account, AccountUsageInfo, UsageProgress } from '@/types'
 
@@ -22,6 +23,34 @@ const account = (id: number, baseURL = 'https://quota.example/v1'): Account => (
   credentials: { base_url: baseURL }, concurrency: 1, priority: 1,
   quota_limit: 100, quota_used: 50,
 } as Account)
+
+describe('Gemini API-key usage refresh key', () => {
+  const fixture: Account = {
+    ...account(98020, 'https://generativelanguage.googleapis.com'),
+    platform: 'gemini',
+    updated_at: '2026-11-29T00:00:00Z',
+    last_used_at: '2026-11-29T00:01:00Z',
+    credentials: {
+      base_url: 'https://generativelanguage.googleapis.com',
+      tier_id: 'aistudio_free',
+    },
+  }
+
+  it.each([
+    ['tier_id', { credentials: { ...fixture.credentials, tier_id: 'aistudio_paid' } }],
+    ['last_used_at', { last_used_at: '2026-11-29T00:02:00Z' }],
+  ])('invalidates on %s changes with equal updated_at', (_field, change) => {
+    const changed = { ...fixture, ...change }
+    expect(changed.updated_at).toBe(fixture.updated_at)
+    expect(buildAccountUsageRefreshKey(changed)).not.toBe(buildAccountUsageRefreshKey(fixture))
+  })
+
+  it('keeps script accounts stable when last_used_at changes', () => {
+    const scripted = { ...fixture, extra: { quota_script: 'function queryQuota() {}' } }
+    const changed = { ...scripted, last_used_at: '2026-11-29T00:02:00Z' }
+    expect(buildAccountUsageRefreshKey(changed)).toBe(buildAccountUsageRefreshKey(scripted))
+  })
+})
 
 describe('API-key account usage extension', () => {
   beforeEach(() => getUsage.mockReset())

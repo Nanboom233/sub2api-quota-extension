@@ -6,8 +6,8 @@ index 2835089f9..bfcb1cb38 100644
  	openAIReferralClient := repository.NewOpenAIReferralClient(privacyClientFactory)
  	openAIQuotaService := service.ProvideOpenAIQuotaService(accountRepository, proxyRepository, openAITokenProvider, privacyClientFactory, openAIReferralClient, openAIGatewayService)
  	usageCache := service.NewUsageCache()
--	accountUsageService := service.ProvideAccountUsageService(accountRepository, usageLogRepository, claudeUsageFetcher, geminiQuotaService, antigravityQuotaFetcher, grokQuotaFetcher, grokQuotaService, openAIQuotaService, usageCache, identityCache, tlsFingerprintProfileService, openAIGatewayService)
-+	accountUsageService := service.ProvideAccountUsageService(accountRepository, usageLogRepository, claudeUsageFetcher, geminiQuotaService, antigravityQuotaFetcher, grokQuotaFetcher, grokQuotaService, openAIQuotaService, usageCache, identityCache, tlsFingerprintProfileService, openAIGatewayService, httpUpstream, configConfig)
+-	accountUsageService := service.ProvideAccountUsageService(accountRepository, usageLogRepository, claudeUsageFetcher, geminiQuotaService, antigravityQuotaFetcher, grokQuotaFetcher, grokQuotaService, openAIQuotaService, usageCache, identityCache, tlsFingerprintProfileService, openAIGatewayService, opsService)
++	accountUsageService := service.ProvideAccountUsageService(accountRepository, usageLogRepository, claudeUsageFetcher, geminiQuotaService, antigravityQuotaFetcher, grokQuotaFetcher, grokQuotaService, openAIQuotaService, usageCache, identityCache, tlsFingerprintProfileService, openAIGatewayService, opsService, httpUpstream, configConfig)
  	pluginRepository := repository.NewPluginRepository(db)
  	pluginHostInfo := providePluginHostInfo(buildInfo)
  	pluginKVStore := repository.NewPluginKVStore(redisClient)
@@ -1689,11 +1689,12 @@ diff --git a/backend/internal/service/account_usage_service.go b/backend/interna
 index 07272f5bf..437350195 100644
 --- a/backend/internal/service/account_usage_service.go
 +++ b/backend/internal/service/account_usage_service.go
-@@ -9,10 +9,12 @@ import (
+@@ -9,11 +9,13 @@ import (
  	"log/slog"
  	"math/rand/v2"
  	"net/http"
 +	"net/url"
+ 	"sort"
  	"strings"
  	"sync"
  	"time"
@@ -2013,19 +2014,19 @@ diff --git a/backend/internal/service/wire.go b/backend/internal/service/wire.go
 index efa0c2587..f0c2b1853 100644
 --- a/backend/internal/service/wire.go
 +++ b/backend/internal/service/wire.go
-@@ -238,6 +238,8 @@ func ProvideAccountUsageService(
- 	identityCache IdentityCache,
+@@ -239,6 +239,8 @@ func ProvideAccountUsageService(
  	tlsFPProfileService *TLSFingerprintProfileService,
  	openAIGatewayService *OpenAIGatewayService,
+ 	opsService *OpsService,
 +	httpUpstream HTTPUpstream,
 +	cfg *config.Config,
  ) *AccountUsageService {
  	service := NewAccountUsageService(
  		accountRepo,
-@@ -253,6 +255,8 @@ func ProvideAccountUsageService(
- 		tlsFPProfileService,
- 	)
- 	service.agentIdentityWS = openAIGatewayService
+@@ -257,6 +259,8 @@ func ProvideAccountUsageService(
+ 	if opsService != nil {
+ 		service.opsMonitoring = opsService
+ 	}
 +	service.upstreamHTTP = httpUpstream
 +	service.upstreamConfig = cfg
  	return service
@@ -2627,15 +2628,49 @@ index 4d64ee789..77d60587b 100644
  export const buildOpenAIUsageRefreshKey = (account: Pick<Account, 'id' | 'platform' | 'type' | 'updated_at' | 'last_used_at' | 'rate_limit_reset_at' | 'extra'>): string => {
    if (account.platform !== 'openai' || account.type !== 'oauth') {
      return ''
-@@ -70,7 +73,27 @@ export const buildGrokUsageRefreshKey = (account: Pick<Account, 'platform' | 'ex
+@@ -70,37 +73,57 @@ export const buildGrokUsageRefreshKey = (account: Pick<Account, 'platform' | 'ex
    ].join('|')
  }
  
--export const buildAccountUsageRefreshKey = (account: Pick<Account, 'id' | 'platform' | 'type' | 'updated_at' | 'last_used_at' | 'rate_limit_reset_at' | 'session_window_start' | 'session_window_end' | 'session_window_status' | 'extra'>): string => {
-+export const buildAccountUsageRefreshKey = (account: Pick<Account, 'id' | 'platform' | 'type' | 'updated_at' | 'last_used_at' | 'rate_limit_reset_at' | 'session_window_start' | 'session_window_end' | 'session_window_status' | 'extra' | 'credentials' | 'proxy_id'>): string => {
+-export const buildAccountUsageRefreshKey = (account: Pick<Account, 'id' | 'platform' | 'type' | 'updated_at' | 'last_used_at' | 'rate_limit_reset_at' | 'session_window_start' | 'session_window_end' | 'session_window_status' | 'credentials' | 'extra'>): string => {
+-  if (account.platform === 'openai') return buildOpenAIUsageRefreshKey(account)
+-
+-  const isClaude = account.platform === 'anthropic' && (account.type === 'oauth' || account.type === 'setup-token')
+-  if (!isClaude && account.platform !== 'gemini') return ''
+-
++export const buildAccountUsageRefreshKey = (account: Pick<Account, 'id' | 'platform' | 'type' | 'updated_at' | 'last_used_at' | 'rate_limit_reset_at' | 'session_window_start' | 'session_window_end' | 'session_window_status' | 'credentials' | 'extra' | 'proxy_id'>): string => {
+   const credentials = account.credentials ?? {}
+   const extra = account.extra ?? {}
+-  return serializeSnapshotRefreshValue([
++  const isClaude = account.platform === 'anthropic' && (account.type === 'oauth' || account.type === 'setup-token')
++  const nativeRefreshKey = isClaude || account.platform === 'gemini' ? serializeSnapshotRefreshValue([
+     account.id,
+     account.platform,
+     account.type,
+     account.last_used_at ?? null,
+     account.session_window_start ?? null,
+     account.session_window_end ?? null,
+     ...(isClaude ? [
+       account.session_window_status ?? null,
+       extra.session_window_utilization ?? null,
+       extra.passive_usage_sampled_at ?? null,
+       extra.passive_usage_7d_utilization ?? null,
+       extra.passive_usage_7d_reset ?? null,
+       extra.passive_usage_7d_oi_utilization ?? null,
+       extra.passive_usage_7d_oi_reset ?? null
+     ] : [
+       // Gemini quota comes from the canonical tier of (oauth_type, tier_id); a
+       // legacy project_id alone makes the backend treat the account as code_assist.
+       // An API key on a third-party base_url has no tier, the official one does.
+       credentials.oauth_type ?? null,
+       credentials.project_id ?? null,
+       credentials.tier_id ?? null,
+       credentials.base_url ?? null
+     ])
+-  ])
++  ]) : ''
++
 +  if (account.type === 'apikey') {
-+    const credentials = account.credentials ?? {}
-+    const extra = account.extra ?? {}
 +    return serializeSnapshotRefreshValue({
 +      id: account.id,
 +      platform: account.platform,
@@ -2650,12 +2685,15 @@ index 4d64ee789..77d60587b 100644
 +      enable_tls_fingerprint: extra.enable_tls_fingerprint,
 +      tls_fingerprint_profile_id: extra.tls_fingerprint_profile_id,
 +      // Saved keys are redacted. A saved update can change the hidden key.
-+      updated_at: account.updated_at
++      updated_at: account.updated_at,
++      native_usage: account.platform === 'gemini' && !hasQuotaScript(account) ? nativeRefreshKey : undefined
 +    })
 +  }
-   if (account.platform === 'openai') return buildOpenAIUsageRefreshKey(account)
- 
-   const isClaude = account.platform === 'anthropic' && (account.type === 'oauth' || account.type === 'setup-token')
++  if (account.platform === 'openai') {
++    return buildOpenAIUsageRefreshKey(account)
++  }
++  return nativeRefreshKey
+ }
 diff --git a/frontend/src/views/admin/AccountsView.vue b/frontend/src/views/admin/AccountsView.vue
 index 4ded2775b..f5a592d39 100644
 --- a/frontend/src/views/admin/AccountsView.vue
