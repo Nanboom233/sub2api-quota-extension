@@ -2259,14 +2259,14 @@ index 24ba7aed1..369cdab1a 100644
  const withUpstreamRequestIdHeader = <T extends Record<string, unknown> | undefined>(extra: T): T | Record<string, unknown> => {
    const name = upstreamRequestIdHeader.value.trim()
    if (!name) return extra
-@@ -5703,6 +5712,7 @@ const resetForm = () => {
+@@ -5747,6 +5756,7 @@ const resetForm = () => {
    apiKeyBaseUrl.value = 'https://api.anthropic.com'
    apiKeyValue.value = ''
    upstreamRequestIdHeader.value = ''
 +  quotaScript.value = ''
    upstreamBillingAutoProbeEnabled.value = true
    upstreamGroupSyncEnabled.value = false
-   editQuotaLimit.value = null
+   createSchedulingThresholdOverrideEnabled.value = false
 @@ -5928,7 +5938,25 @@ const buildAnthropicExtra = (base?: Record<string, unknown>): Record<string, unk
  }
  

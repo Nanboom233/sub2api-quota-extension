@@ -1,5 +1,5 @@
 import { defineComponent } from 'vue'
-import { flushPromises, mount, shallowMount } from '@vue/test-utils'
+import { flushPromises, mount, shallowMount, type VueWrapper } from '@vue/test-utils'
 import { beforeEach, describe, expect, it, vi } from 'vitest'
 import QuotaScriptEditor from '@/components/account/QuotaScriptEditor.vue'
 import CreateAccountModal from '@/components/account/CreateAccountModal.vue'
@@ -71,18 +71,19 @@ describe('quota script editor and forms', () => {
     } finally { wrapper.unmount() }
   })
 
+  const clickButton = async (wrapper: VueWrapper, text: string) => {
+    const button = wrapper.findAll('button').find(item => item.text().includes(text))
+    expect(button).toBeDefined()
+    await button!.trigger('click')
+  }
+
   it('saves a create draft and supplies its connection to the shared editor', async () => {
     const wrapper = shallowMount(CreateAccountModal, {
       props: { show: true, proxies: [], groups: [] }, global: { stubs: { BaseDialog: Dialog } }
     })
     try {
-      const click = async (text: string) => {
-        const button = wrapper.findAll('button').find(item => item.text().includes(text))
-        expect(button).toBeDefined()
-        await button!.trigger('click')
-      }
-      await click('OpenAI')
-      await click('API Key')
+      await clickButton(wrapper, 'OpenAI')
+      await clickButton(wrapper, 'API Key')
       await wrapper.get('form#create-account-form input[type="text"]').setValue('script account')
       await wrapper.get('form#create-account-form input[type="password"]').setValue('draft-key')
       const editor = wrapper.getComponent(QuotaScriptEditor)
@@ -92,7 +93,46 @@ describe('quota script editor and forms', () => {
       await flushPromises()
       expect(create).toHaveBeenCalledWith(expect.objectContaining({ type: 'apikey', extra: expect.objectContaining({ quota_script: script }) }))
       expect(testQuotaScript).not.toHaveBeenCalled()
-    } finally { wrapper.unmount() }
+    } finally {
+      wrapper.unmount()
+    }
+  })
+
+  it('resets quotaScript and native scheduling threshold overrides when closed and reopened', async () => {
+    const wrapper = shallowMount(CreateAccountModal, {
+      props: { show: true, proxies: [], groups: [] }, global: { stubs: { BaseDialog: Dialog } }
+    })
+    try {
+      await clickButton(wrapper, 'OpenAI')
+      await clickButton(wrapper, 'API Key')
+      wrapper.getComponent(QuotaScriptEditor).vm.$emit('update:modelValue', script)
+      await wrapper.get('[data-testid="create-account-scheduling-threshold-enabled"]').setValue(true)
+      await wrapper.get('[data-testid="create-account-scheduling-threshold-value"]').setValue('75')
+      expect(wrapper.getComponent(QuotaScriptEditor).props('modelValue')).toBe(script)
+
+      await wrapper.setProps({ show: false })
+      await wrapper.setProps({ show: true })
+      await clickButton(wrapper, 'OpenAI')
+      await clickButton(wrapper, 'API Key')
+
+      expect(wrapper.getComponent(QuotaScriptEditor).props('modelValue')).toBe('')
+      const thresholdToggle = wrapper.get('[data-testid="create-account-scheduling-threshold-enabled"]')
+      expect((thresholdToggle.element as HTMLInputElement).checked).toBe(false)
+      await thresholdToggle.setValue(true)
+      expect((wrapper.get('[data-testid="create-account-scheduling-threshold-value"]').element as HTMLInputElement).value).toBe('100')
+      await thresholdToggle.setValue(false)
+
+      await wrapper.get('form#create-account-form input[type="text"]').setValue('clean account')
+      await wrapper.get('form#create-account-form input[type="password"]').setValue('clean-key')
+      await wrapper.get('form#create-account-form').trigger('submit.prevent')
+      await flushPromises()
+      expect(create).toHaveBeenCalledWith(expect.objectContaining({ type: 'apikey' }))
+      const payload = create.mock.calls[0]?.[0]
+      expect(payload?.extra?.quota_script).toBeUndefined()
+      expect(payload?.credentials?.account_scheduling_threshold).toBeUndefined()
+    } finally {
+      wrapper.unmount()
+    }
   })
 
   it('loads and clears saved code without losing unrelated extra values', async () => {
