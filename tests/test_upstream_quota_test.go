@@ -235,6 +235,15 @@ func (r *quotaAccountRepoFixture) ListShadowsByParent(_ context.Context, _ int64
 	return nil, nil
 }
 
+// plainQuotaUpdateRepo omits AccountBillingSettingsRepository so UpdateAccount exercises its direct Update path.
+type plainQuotaUpdateRepo struct {
+	*upstreamBillingProbeAccountRepo
+}
+
+func (r *plainQuotaUpdateRepo) ListShadowsByParent(_ context.Context, _ int64) ([]*Account, error) {
+	return nil, nil
+}
+
 func (r *quotaAccountRepoFixture) Update(_ context.Context, account *Account) error {
 	if r.onBeforeUpdate != nil {
 		r.onBeforeUpdate()
@@ -1288,6 +1297,36 @@ func TestUpstreamQuotaAdminSingleAndBulkIdentityAndScriptReset(t *testing.T) {
 	require.NotNil(t, updated2.TempUnschedulableUntil)
 	require.True(t, otherPause.Equal(*updated2.TempUnschedulableUntil))
 	require.Equal(t, "cn_balance_low", updated2.TempUnschedulableReason)
+
+	// 3b. Single-account ProxyID-only update clears probe snapshot, managed quota keys, and apikey_quota_ pause
+	// on the direct UpdateAccount path.
+	singleProxyID := int64(77)
+	plainRepo := &plainQuotaUpdateRepo{
+		upstreamBillingProbeAccountRepo: &upstreamBillingProbeAccountRepo{
+			accounts: map[int64]*Account{
+				10: {
+					ID: 10, Name: "acct-proxy", Platform: PlatformOpenAI, Type: AccountTypeAPIKey,
+					Status: StatusActive, Schedulable: true,
+					TempUnschedulableUntil:  &futurePause,
+					TempUnschedulableReason: apiKeyQuotaTempUnschedulableReasonPrefix,
+					Credentials:             map[string]any{"api_key": "key-proxy", "base_url": "https://relay.example/v1"},
+					Extra:                   seedManagedExtra(false),
+				},
+			},
+		},
+	}
+	plainUpdated, err := (&adminServiceImpl{accountRepo: plainRepo}).UpdateAccount(context.Background(), 10, &UpdateAccountInput{
+		ProxyID: &singleProxyID,
+	})
+	require.NoError(t, err)
+	require.NotNil(t, plainUpdated.ProxyID)
+	require.Equal(t, int64(77), *plainUpdated.ProxyID)
+	require.NotContains(t, plainUpdated.Extra, UpstreamBillingProbeExtraKey)
+	for _, key := range APIKeyQuotaManagedExtraKeys {
+		require.NotContains(t, plainUpdated.Extra, key)
+	}
+	require.Nil(t, plainUpdated.TempUnschedulableUntil)
+	require.Empty(t, plainUpdated.TempUnschedulableReason)
 
 	// 4. BulkUpdateAccounts rejects malformed quota_script before writing.
 	bulkCountBefore := len(repo.bulkUpdates)
