@@ -1,3 +1,4 @@
+import { nextTick } from 'vue'
 import { beforeEach, describe, expect, it, vi } from 'vitest'
 import { flushPromises, mount } from '@vue/test-utils'
 import AccountUsageCell from '@/components/account/AccountUsageCell.vue'
@@ -59,7 +60,7 @@ describe('API-key account usage extension', () => {
     const fixture = account(98001)
     const resetAt = '2099-01-02T03:04:00Z'
     const requestBatchedUsage = vi.fn()
-    const wrapper = mount(AccountUsageCell, { props: {
+    const wrapper = mount(AccountUsageCell, { attachTo: document.body, props: {
       account: fixture,
       todayStats: { requests: 12, tokens: 300, cost: 1.25, standard_cost: 1.25, user_cost: 1.5 },
       requestBatchedUsage,
@@ -75,8 +76,26 @@ describe('API-key account usage extension', () => {
       expect(remoteBars.map(bar => [bar.props('label'), bar.props('utilization')])).toEqual([
         ['5h', 10], ['1d', 20], ['7d', 30], ['30d', 40], ['total', 50],
       ])
-      expect(remoteBars[0]!.text()).toContain(`dashboard.platformQuota.resetsAt ${formatDateTimeToMinute(resetAt)}`)
-      expect(remoteBars[1]!.text()).not.toContain('dashboard.platformQuota.resetsAt')
+      // The reset-time tooltip is teleported to body, so it is closed until hover.
+      const bodyTip = (): string | undefined => document.body.querySelector('[role="tooltip"]')?.textContent ?? undefined
+      const resetTrigger = remoteBars[0]!.findAll('span').find(span => span.attributes('tabindex') === '0')!
+      expect(bodyTip()).toBeUndefined()
+      expect(resetTrigger.attributes('title')).toBeUndefined()
+      await resetTrigger.trigger('mouseenter')
+      expect(bodyTip()).toContain(`dashboard.platformQuota.resetsAt ${formatDateTimeToMinute(resetAt)}`)
+      await resetTrigger.trigger('mouseleave')
+      expect(bodyTip()).toBeUndefined()
+      await resetTrigger.trigger('focusin')
+      expect(bodyTip()).toContain(`dashboard.platformQuota.resetsAt ${formatDateTimeToMinute(resetAt)}`)
+      await resetTrigger.trigger('focusout')
+      expect(bodyTip()).toBeUndefined()
+
+      // A bar without a reset time renders no reset trigger, so it has no
+      // focusable span and no tooltip.
+      expect(remoteBars[1]!.find('span.text-gray-400').exists()).toBe(false)
+      expect(remoteBars[1]!.find('span[tabindex]').exists()).toBe(false)
+      await remoteBars[1]!.trigger('mouseenter')
+      expect(bodyTip()).toBeUndefined()
       expect(wrapper.find(`span[title="${upstreamTitle}"]`).text()).toBe('USD 0.00')
       expect(wrapper.text()).toContain('12 req')
       await wrapper.setProps({ manualRefreshToken: 1 })
@@ -85,6 +104,66 @@ describe('API-key account usage extension', () => {
       expect(wrapper.find('.text-amber-600').exists()).toBe(false)
       expect(wrapper.text()).toContain('12 req')
       expect(wrapper.findAllComponents(UsageProgressBar).map(bar => [bar.props('label'), bar.props('utilization')])).toEqual([['total', 50]])
+    } finally {
+      wrapper.unmount()
+    }
+  })
+
+  it('flips the reset tooltip below the trigger when the viewport top leaves no room', async () => {
+    const fixture = account(98002)
+    const resetAt = '2099-01-02T03:04:00Z'
+    const wrapper = mount(AccountUsageCell, { attachTo: document.body, props: {
+      account: fixture,
+      todayStats: { requests: 1, tokens: 2, cost: 0, standard_cost: 0 },
+      requestBatchedUsage: vi.fn(),
+      batchedUsage: usage({ five_hour: { ...progress(10), resets_at: resetAt } }),
+    } })
+    // The trigger sits 10px below the viewport top, so a tooltip above it does
+    // not fit and the arrow must point up from the flipped placement.
+    const rectOf = (element: Element) => element.getAttribute('role') === 'tooltip'
+      ? { width: 160, height: 40, top: 0, bottom: 40, left: 0, right: 160 }
+      : { width: 32, height: 16, top: 10, bottom: 26, left: 100, right: 132 }
+    const rectSpy = vi.spyOn(Element.prototype, 'getBoundingClientRect').mockImplementation(function (this: Element) {
+      return { ...rectOf(this), x: 0, y: 0, toJSON: () => ({}) } as DOMRect
+    })
+    try {
+      await flushPromises()
+      const bars = wrapper.findAllComponents(UsageProgressBar).filter(bar => bar.attributes('title') === upstreamTitle)
+      const trigger = bars[0]!.findAll('span').find(span => span.attributes('tabindex') === '0')!
+      await trigger.trigger('mouseenter')
+      await nextTick()
+      const tip = document.body.querySelector('[role="tooltip"]') as HTMLElement
+      const arrow = tip.querySelector('span') as HTMLElement
+      expect(tip.style.top).toBe('34px')
+      expect(arrow.className).toContain('-top-1')
+      expect(arrow.className).not.toContain('-bottom-1')
+    } finally {
+      rectSpy.mockRestore()
+      wrapper.unmount()
+    }
+  })
+
+  it('closes the reset tooltip when utilization becomes unknown and keeps it closed on recovery', async () => {
+    const resetAt = '2099-01-02T03:04:00Z'
+    const wrapper = mount(UsageProgressBar, {
+      attachTo: document.body,
+      props: { label: '5h', utilization: 25, resetsAt: resetAt, utilizationUnknown: false },
+    })
+    try {
+      const bodyTip = () => document.body.querySelector('[role="tooltip"]')
+      await wrapper.get('span[tabindex="0"]').trigger('mouseenter')
+      await nextTick()
+      expect(bodyTip()?.textContent).toContain(`dashboard.platformQuota.resetsAt ${formatDateTimeToMinute(resetAt)}`)
+
+      await wrapper.setProps({ utilizationUnknown: true })
+      await nextTick()
+      expect(wrapper.find('span[tabindex="0"]').exists()).toBe(false)
+      expect(bodyTip()).toBeNull()
+
+      await wrapper.setProps({ utilizationUnknown: false })
+      await nextTick()
+      expect(wrapper.find('span[tabindex="0"]').exists()).toBe(true)
+      expect(bodyTip()).toBeNull()
     } finally {
       wrapper.unmount()
     }

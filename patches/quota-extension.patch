@@ -2519,37 +2519,128 @@ index 0000000..ffb196c
 +  </div>
 +</template>
 diff --git a/frontend/src/components/account/UsageProgressBar.vue b/frontend/src/components/account/UsageProgressBar.vue
-index 12e9643..23716a6 100644
+index 12e9643..5cab497 100644
 --- a/frontend/src/components/account/UsageProgressBar.vue
 +++ b/frontend/src/components/account/UsageProgressBar.vue
-@@ -54,8 +54,17 @@
+@@ -54,19 +54,48 @@
        </span>
  
        <!-- Reset time -->
 -      <span v-if="shouldShowResetTime" class="shrink-0 text-[10px] text-gray-400">
-+      <span v-if="shouldShowResetTime" class="group relative shrink-0 text-[10px] text-gray-400">
++      <span
++        v-if="shouldShowResetTime"
++        ref="resetTriggerRef"
++        class="shrink-0 text-[10px] text-gray-400"
++        :tabindex="resetsAt ? 0 : undefined"
++        @mouseenter="openResetTooltip"
++        @mouseleave="closeResetTooltip"
++        @focusin="openResetTooltip"
++        @focusout="closeResetTooltip"
++      >
          {{ formatResetTime }}
-+        <span
-+          v-if="resetsAt"
-+          class="pointer-events-none absolute bottom-full left-1/2 z-50 mb-2 w-max max-w-[320px] -translate-x-1/2 whitespace-nowrap rounded bg-gray-900 px-3 py-2 text-center text-xs leading-relaxed text-white opacity-0 transition-opacity group-hover:opacity-100 dark:bg-gray-700"
-+        >
-+          {{ t('dashboard.platformQuota.resetsAt', { time: formatDateTimeToMinute(resetsAt) }) }}
-+          <span
-+            class="absolute left-1/2 top-full -translate-x-1/2 border-4 border-transparent border-t-gray-900 dark:border-t-gray-700"
-+          ></span>
-+        </span>
        </span>
      </div>
++    <Teleport to="body">
++      <div
++        v-if="showResetTooltip && resetTooltipText"
++        ref="resetTooltipRef"
++        role="tooltip"
++        class="pointer-events-none fixed z-[99999] w-max max-w-[320px] whitespace-nowrap rounded bg-gray-900 px-3 py-2 text-center text-xs leading-relaxed text-white shadow-xl dark:bg-gray-700"
++        :style="{ top: resetTooltipPos.top, left: resetTooltipPos.left }"
++      >
++        {{ resetTooltipText }}
++        <span
++          :class="[
++            'absolute h-2 w-2 -translate-x-1/2 rotate-45 bg-gray-900 dark:bg-gray-700',
++            resetTooltipPos.below ? '-top-1' : '-bottom-1'
++          ]"
++          :style="{ left: resetTooltipPos.arrowLeft }"
++          aria-hidden="true"
++        />
++      </div>
++    </Teleport>
    </div>
-@@ -66,7 +75,7 @@ import { computed, onMounted, onUnmounted, ref, watch } from 'vue'
+ </template>
+ 
+ <script setup lang="ts">
+-import { computed, onMounted, onUnmounted, ref, watch } from 'vue'
++import { computed, nextTick, onMounted, onUnmounted, ref, watch } from 'vue'
  import { useIntervalFn } from '@vueuse/core'
  import { useI18n } from 'vue-i18n'
  import type { WindowStats } from '@/types'
 -import { formatCompactNumber } from '@/utils/format'
 +import { formatCompactNumber, formatDateTimeToMinute } from '@/utils/format'
++import { getTooltipPosition } from '@/utils/floatingPanel'
  
  const props = withDefaults(
    defineProps<{
+@@ -227,6 +256,66 @@ const formatResetTime = computed(() => {
+   }
+ })
+ 
++// Reset-time tooltip teleported to body so sticky headers and scroll
++// containers do not clip it, flipping below near the top viewport edge.
++const resetTriggerRef = ref<HTMLElement | null>(null)
++const resetTooltipRef = ref<HTMLElement | null>(null)
++const showResetTooltip = ref(false)
++const resetTooltipPos = ref({ top: '', left: '', arrowLeft: '50%', below: false })
++const resetTooltipText = computed(() =>
++  shouldShowResetTime.value && props.resetsAt
++    ? t('dashboard.platformQuota.resetsAt', { time: formatDateTimeToMinute(props.resetsAt) })
++    : ''
++)
++
++const updateResetTooltipPosition = () => {
++  if (!resetTriggerRef.value || !resetTooltipRef.value) {
++    return
++  }
++  const rect = resetTriggerRef.value.getBoundingClientRect()
++  const tipRect = resetTooltipRef.value.getBoundingClientRect()
++  const next = getTooltipPosition(rect, { width: tipRect.width, height: tipRect.height }, window.innerWidth, window.innerHeight)
++  resetTooltipPos.value = {
++    top: `${next.top}px`,
++    left: `${next.left}px`,
++    arrowLeft: tipRect.width >= 20 ? `${Math.max(10, Math.min(rect.left + rect.width / 2 - next.left, tipRect.width - 10))}px` : '50%',
++    below: next.top >= rect.bottom
++  }
++}
++
++const openResetTooltip = () => {
++  if (resetTooltipText.value) {
++    showResetTooltip.value = true
++  }
++}
++
++const closeResetTooltip = () => {
++  showResetTooltip.value = false
++}
++
++watch([showResetTooltip, resetTooltipText], ([open, text], _, onCleanup) => {
++  if (!text) {
++    showResetTooltip.value = false
++    return
++  }
++  if (!open) {
++    return
++  }
++  let active = true
++  window.addEventListener('scroll', updateResetTooltipPosition, true)
++  window.addEventListener('resize', updateResetTooltipPosition)
++  void nextTick(() => {
++    if (active) {
++      updateResetTooltipPosition()
++    }
++  })
++  onCleanup(() => {
++    active = false
++    window.removeEventListener('scroll', updateResetTooltipPosition, true)
++    window.removeEventListener('resize', updateResetTooltipPosition)
++  })
++})
++
+ // Window stats formatters
+ const formatRequests = computed(() => {
+   if (!props.windowStats) return ''
 diff --git a/frontend/src/components/account/__tests__/AccountUsageCell.spec.ts b/frontend/src/components/account/__tests__/AccountUsageCell.spec.ts
 index ddbb2b4..e2911f0 100644
 --- a/frontend/src/components/account/__tests__/AccountUsageCell.spec.ts
