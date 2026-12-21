@@ -5,14 +5,14 @@ import AccountsView from '@/views/admin/AccountsView.vue'
 import AccountUsageCell from '@/components/account/AccountUsageCell.vue'
 import type { Account, AccountUsageInfo } from '@/types'
 
-const { list, getBatchUsage, getBatchTodayStats, getSettings, getProxies, getGroups } = vi.hoisted(() => ({
-  list: vi.fn(), getBatchUsage: vi.fn(), getBatchTodayStats: vi.fn(),
+const { list, getUsage, getBatchUsage, getBatchTodayStats, getSettings, getProxies, getGroups } = vi.hoisted(() => ({
+  list: vi.fn(), getUsage: vi.fn(), getBatchUsage: vi.fn(), getBatchTodayStats: vi.fn(),
   getSettings: vi.fn(), getProxies: vi.fn(), getGroups: vi.fn(),
 }))
 vi.mock('@/api/admin', () => ({ adminAPI: {
-  accounts: { list, getBatchUsage, listWithEtag: vi.fn(),
+  accounts: { list, getUsage, getBatchUsage, listWithEtag: vi.fn(),
     getBatchTodayStats, getUpstreamBillingProbeSettings: getSettings },
-  proxies: { getAll: getProxies }, groups: { getAll: getGroups },
+  proxies: { getAllWithCount: getProxies }, groups: { getAll: getGroups },
 } }))
 vi.mock('@/stores/app', () => ({ useAppStore: () => ({
   showError: vi.fn(), showWarning: vi.fn(), showSuccess: vi.fn(), showInfo: vi.fn(),
@@ -67,6 +67,7 @@ describe('unified account batch usage refresh', () => {
     vi.useFakeTimers()
     localStorage.clear()
     list.mockReset()
+    getUsage.mockReset()
     getBatchUsage.mockReset()
     getBatchTodayStats.mockResolvedValue({ stats: {} })
     getSettings.mockResolvedValue({ enabled: false })
@@ -102,6 +103,43 @@ describe('unified account batch usage refresh', () => {
       expect(cell.props('batchedUsage')?.balance).toBe(7)
       expect(cell.props('batchedUsageError')).toBeNull()
       expect(cell.props('batchedUsageLoading')).toBe(false)
+    } finally { wrapper.unmount() }
+  })
+
+  it('keeps a same-key balance but clears it before a changed script fails', async () => {
+    const refresh = deferred()
+    const changed = deferred()
+    getBatchUsage.mockResolvedValueOnce(result(17))
+      .mockReturnValueOnce(refresh.promise).mockReturnValueOnce(changed.promise)
+    vi.spyOn(console, 'error').mockImplementation(() => {})
+    const wrapper = mountView([{ ...row(42), credentials: {} }])
+    try {
+      await flushBatch()
+      const cell = wrapper.getComponent(AccountUsageCell)
+      const account = cell.props('account')
+      expect(cell.text()).toContain('USD 17.00')
+      cell.props('requestBatchedUsage')!(account, { force: true })
+      await flushBatch()
+      expect(cell.text()).toContain('USD 17.00')
+      expect(cell.get('[role="status"]').isVisible()).toBe(true)
+      account.extra = { quota_script: 'saved script' }
+      await flushBatch()
+      expect(cell.props('batchedUsage')).toBeNull()
+      expect(cell.text()).not.toContain('USD 17.00')
+      expect(cell.get('[role="status"]').isVisible()).toBe(true)
+      changed.reject(new Error('transport failed'))
+      await flushPromises()
+      expect(cell.text()).toContain('admin.accounts.quotaScript.labelFailed')
+      refresh.resolve(result(17))
+      await flushPromises()
+      expect(cell.props('batchedUsage')).toBeNull()
+      expect(cell.props('batchedUsageError')).toBe('Failed')
+      expect(cell.find('[role="status"]').exists()).toBe(false)
+      account.extra = {}
+      await flushBatch()
+      expect(getBatchUsage).toHaveBeenCalledTimes(3)
+      expect(cell.props('batchedUsageError')).toBeNull()
+      expect(cell.text()).not.toContain('admin.accounts.quotaScript.label')
     } finally { wrapper.unmount() }
   })
 
@@ -144,5 +182,77 @@ describe('unified account batch usage refresh', () => {
       expect(cell.props('batchedUsageError')).toBeNull()
       expect(cell.props('batchedUsageLoading')).toBe(false)
     } finally { wrapper.unmount() }
+  })
+
+  it('batches scripted official Gemini rows alongside independent passive refresh and routes batch errors to the script block', async () => {
+    const geminiRow: Account = {
+      ...row(44),
+      platform: 'gemini',
+      last_used_at: '2026-11-30T00:00:00Z',
+      credentials: { base_url: 'https://generativelanguage.googleapis.com', tier_id: 'aistudio_free' },
+      extra: { quota_script: 'function queryQuota(){ return { balance: 5 } }' },
+    }
+    getUsage
+      .mockResolvedValueOnce({
+        updated_at: null, five_hour: null, seven_day: null, seven_day_sonnet: null,
+        gemini_shared_daily: { utilization: 30, resets_at: null, remaining_seconds: 0 },
+      })
+      .mockResolvedValueOnce({
+        updated_at: null, five_hour: null, seven_day: null, seven_day_sonnet: null,
+        gemini_shared_daily: { utilization: 45, resets_at: null, remaining_seconds: 0 },
+      })
+    getBatchUsage
+      .mockResolvedValueOnce({ usage: { '44': usage(5) }, errors: {} })
+      .mockResolvedValueOnce({ usage: {}, errors: { '44': 'Batch script error' } })
+
+    const wrapper = mountView([geminiRow])
+    try {
+      await flushBatch()
+      expect(getBatchUsage).toHaveBeenCalledWith([44], false)
+      expect(getUsage).toHaveBeenCalledTimes(1)
+      expect(getUsage).toHaveBeenLastCalledWith(44, 'passive', false)
+      const cell = wrapper.getComponent(AccountUsageCell)
+      expect(cell.text()).toContain('admin.accounts.gemini.quotaPolicy.simulatedNote')
+      expect(cell.text()).toContain('admin.accounts.quotaScript.labelUSD 5.00')
+
+      // last_used_at updates refresh only local passive Gemini usage without re-batching the script.
+      cell.props('account').last_used_at = '2026-11-30T00:01:00Z'
+      await flushBatch()
+      expect(getBatchUsage).toHaveBeenCalledTimes(1)
+      expect(getUsage).toHaveBeenCalledTimes(2)
+
+      // Batch error with null batchedUsage stays inside the script block without disturbing native Gemini bars.
+      cell.props('requestBatchedUsage')!(cell.props('account'), { force: true })
+      await flushBatch()
+      expect(getBatchUsage).toHaveBeenCalledTimes(2)
+      expect(getUsage).toHaveBeenCalledTimes(2)
+      expect(cell.text()).toContain('admin.accounts.quotaScript.labelBatch script error')
+      expect(cell.find('.text-red-500').exists()).toBe(false)
+      expect(cell.text()).toContain('admin.accounts.gemini.quotaPolicy.simulatedNote')
+    } finally { wrapper.unmount() }
+  })
+
+  it('refreshes immediately via single query when saved configuration changes outside the mobile viewport', async () => {
+    const media = vi.spyOn(window, 'matchMedia').mockImplementation((query): MediaQueryList => ({
+      matches: false, media: query, addEventListener: vi.fn(), removeEventListener: vi.fn(),
+      onchange: null, addListener: vi.fn(), removeListener: vi.fn(), dispatchEvent: vi.fn(),
+    }))
+    getUsage.mockResolvedValueOnce(usage(25))
+    const wrapper = mountView()
+    try {
+      await flushBatch()
+      expect(getBatchUsage).not.toHaveBeenCalled()
+      expect(getUsage).not.toHaveBeenCalled()
+      const cell = wrapper.getComponent(AccountUsageCell)
+      cell.props('account').updated_at = '2026-11-30T01:00:00Z'
+      await flushBatch()
+      expect(getBatchUsage).not.toHaveBeenCalled()
+      expect(getUsage).toHaveBeenCalledTimes(1)
+      expect(getUsage).toHaveBeenLastCalledWith(42)
+      expect(cell.props('batchedUsage')?.balance).toBe(25)
+    } finally {
+      wrapper.unmount()
+      media.mockRestore()
+    }
   })
 })

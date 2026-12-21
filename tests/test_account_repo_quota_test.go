@@ -13,6 +13,7 @@ import (
 	"github.com/DATA-DOG/go-sqlmock"
 	dbent "github.com/Wei-Shaw/sub2api/ent"
 	"github.com/Wei-Shaw/sub2api/internal/service"
+	"github.com/lib/pq"
 	"github.com/stretchr/testify/require"
 
 	"entgo.io/ent/dialect"
@@ -250,7 +251,10 @@ func TestQuotaBalanceSourceCacheAndReset(t *testing.T) {
 	exec := &recordingSQLExecutor{result: rowsAffectedResult(1)}
 	repo := &accountRepository{sql: exec}
 	require.NoError(t, repo.ResetQuotaUsedAndClearRateLimitCooldown(context.Background(), 19))
-	require.Contains(t, normalizeSQLWhitespace(exec.execQueries[0]), "- 'apikey_quota_balance_exhausted'")
+	resetSQL := normalizeSQLWhitespace(exec.execQueries[0])
+	require.Contains(t, resetSQL, "- 'apikey_quota_balance_exhausted'")
+	require.Contains(t, resetSQL, "left(COALESCE(temp_unschedulable_reason, ''), 13) = 'apikey_quota_'")
+	require.NotContains(t, resetSQL, "LIKE 'apikey_quota_%'")
 }
 
 func TestQuotaAccountEditUsesNativeTransaction(t *testing.T) {
@@ -399,10 +403,169 @@ func TestUpdateExtraAndBulkUpdateStripNilQuotaKeysAndConditionalPause(t *testing
 		for _, key := range service.APIKeyQuotaManagedExtraKeys {
 			require.Contains(t, sqlText, "- '"+key+"'")
 		}
-		require.Contains(t, sqlText, "temp_unschedulable_until = CASE WHEN temp_unschedulable_reason LIKE 'apikey_quota_%' THEN NULL ELSE temp_unschedulable_until END")
-		require.Contains(t, sqlText, "temp_unschedulable_reason = CASE WHEN temp_unschedulable_reason LIKE 'apikey_quota_%' THEN NULL ELSE temp_unschedulable_reason END")
+		require.Contains(t, sqlText, "temp_unschedulable_until = CASE WHEN left(COALESCE(temp_unschedulable_reason, ''), 13) = 'apikey_quota_' THEN NULL ELSE temp_unschedulable_until END")
+		require.Contains(t, sqlText, "temp_unschedulable_reason = CASE WHEN left(COALESCE(temp_unschedulable_reason, ''), 13) = 'apikey_quota_' THEN NULL ELSE temp_unschedulable_reason END")
+		require.NotContains(t, sqlText, "LIKE 'apikey_quota_%'")
 		require.Contains(t, sqlText, "WHERE id = ANY($3) AND deleted_at IS NULL")
 		require.Len(t, exec.execArgs[0], 3)
 		require.True(t, strings.Contains(normalizeSQLWhitespace(exec.execQueries[1]), "INSERT INTO scheduler_outbox"))
+	})
+}
+
+func TestProxyAndCredentialIdentityQuotaCleanup(t *testing.T) {
+	ctx := context.Background()
+	setup := func(t *testing.T) (*accountRepository, sqlmock.Sqlmock) {
+		t.Helper()
+		db, mock, err := sqlmock.New()
+		require.NoError(t, err)
+		client := dbent.NewClient(dbent.Driver(entsql.OpenDB(dialect.Postgres, db)))
+		t.Cleanup(func() {
+			require.NoError(t, mock.ExpectationsWereMet())
+			_ = client.Close()
+		})
+		return newAccountRepositoryWithSQL(client, db, nil), mock
+	}
+	keys := pq.Array(service.APIKeyQuotaManagedExtraKeys)
+	prefix := regexp.QuoteMeta("left(COALESCE(temp_unschedulable_reason, ''), 13) = 'apikey_quota_'")
+	cleanup := `UPDATE accounts SET extra = extra - \$1::text\[\], temp_unschedulable_until = CASE WHEN ` + prefix +
+		` THEN NULL .*temp_unschedulable_reason = CASE WHEN ` + prefix +
+		` THEN NULL .*WHERE type = 'apikey' AND deleted_at IS NULL AND \(extra \?\| \$1::text\[\] OR ` + prefix + `\) AND `
+
+	t.Run("proxy rows close before the outbox", func(t *testing.T) {
+		repo, mock := setup(t)
+		mock.ExpectBegin()
+		mock.ExpectQuery(cleanup+`proxy_id = \$2 RETURNING id`).WithArgs(keys, int64(9)).
+			WillReturnRows(sqlmock.NewRows([]string{"id"}).AddRow(20).AddRow(15)).RowsWillBeClosed()
+		mock.ExpectExec("INSERT INTO scheduler_outbox").
+			WithArgs(service.SchedulerOutboxEventAccountBulkChanged, nil, nil, []byte(`{"account_ids":[15,20]}`)).
+			WillReturnResult(sqlmock.NewResult(1, 1))
+		mock.ExpectCommit()
+		tx, err := repo.client.Tx(ctx)
+		require.NoError(t, err)
+		ids, err := clearProxyAPIKeyQuotaState(ctx, tx, 9)
+		require.NoError(t, err)
+		require.Equal(t, []int64{20, 15}, ids)
+		require.NoError(t, enqueueProxyProbeAccountChanges(ctx, tx, ids))
+		require.NoError(t, tx.Commit())
+	})
+
+	t.Run("a proxy row error aborts cleanup", func(t *testing.T) {
+		repo, mock := setup(t)
+		failure := errors.New("quota row failed")
+		mock.ExpectBegin()
+		mock.ExpectQuery(cleanup+`proxy_id = \$2 RETURNING id`).WithArgs(keys, int64(9)).
+			WillReturnRows(sqlmock.NewRows([]string{"id"}).AddRow(15).RowError(0, failure)).RowsWillBeClosed()
+		mock.ExpectRollback()
+		tx, err := repo.client.Tx(ctx)
+		require.NoError(t, err)
+		_, err = clearProxyAPIKeyQuotaState(ctx, tx, 9)
+		require.ErrorIs(t, err, failure)
+		require.NoError(t, tx.Rollback())
+	})
+
+	t.Run("expiry checks the current target including null", func(t *testing.T) {
+		repo, mock := setup(t)
+		ids := []int64{31, 32}
+		backup := int64(88)
+		for _, target := range []*int64{nil, &backup} {
+			mock.ExpectExec(cleanup+`proxy_id IS NOT DISTINCT FROM \$2 AND id = ANY\(\$3\)`).
+				WithArgs(keys, target, pq.Array(ids)).WillReturnResult(sqlmock.NewResult(0, 2))
+			require.NoError(t, clearSwitchedProxyAPIKeyQuotaState(ctx, repo.sql, ids, target))
+		}
+	})
+
+	for _, name := range []string{"changed", "same", "no fallback", "reversal failed", "cleanup failed", "context tx", "bound tx", "outbox failed"} {
+		t.Run("revert/"+name, func(t *testing.T) {
+			repo, mock := setup(t)
+			var caller *dbent.Tx
+			callCtx := ctx
+			mock.ExpectBegin()
+			if name == "context tx" || name == "bound tx" {
+				var err error
+				caller, err = repo.client.Tx(ctx)
+				require.NoError(t, err)
+				if name == "context tx" {
+					callCtx = dbent.NewTxContext(ctx, caller)
+					repo.sql = nil
+				} else {
+					repo = newAccountRepositoryWithSQL(caller.Client(), caller, nil)
+				}
+			}
+			const id int64 = 51
+			rows := sqlmock.NewRows([]string{"changed"})
+			if name != "no fallback" {
+				rows.AddRow(name != "same")
+			}
+			mock.ExpectQuery(regexp.QuoteMeta("SELECT proxy_id IS DISTINCT FROM proxy_fallback_origin_id FROM accounts WHERE id = $1 AND proxy_fallback_origin_id IS NOT NULL AND deleted_at IS NULL FOR UPDATE")).
+				WithArgs(id).WillReturnRows(rows).RowsWillBeClosed()
+			var wantErr error
+			if name == "no fallback" {
+				wantErr = service.ErrAccountNotInFallback
+			} else {
+				revert := mock.ExpectExec(`UPDATE accounts SET .*proxy_id=proxy_fallback_origin_id, proxy_fallback_origin_id=NULL`).WithArgs(id)
+				if name == "reversal failed" {
+					wantErr = errors.New(name)
+					revert.WillReturnError(wantErr)
+				} else {
+					revert.WillReturnResult(sqlmock.NewResult(0, 1))
+				}
+			}
+			if wantErr == nil && name != "same" {
+				clear := mock.ExpectExec(cleanup+`id = \$2$`).WithArgs(keys, id)
+				if name == "cleanup failed" {
+					wantErr = errors.New(name)
+					clear.WillReturnError(wantErr)
+				} else {
+					clear.WillReturnResult(sqlmock.NewResult(0, 1))
+				}
+			}
+			if wantErr != nil {
+				mock.ExpectRollback()
+			} else {
+				if caller == nil {
+					mock.ExpectCommit()
+				}
+				outbox := mock.ExpectExec("INSERT INTO scheduler_outbox").
+					WithArgs(service.SchedulerOutboxEventAccountChanged, id, nil, nil, sqlmock.AnyArg())
+				if name == "outbox failed" {
+					outbox.WillReturnError(errors.New(name))
+				} else {
+					outbox.WillReturnResult(sqlmock.NewResult(1, 1))
+				}
+			}
+			require.ErrorIs(t, repo.RevertProxyFallback(callCtx, id), wantErr)
+			if caller != nil {
+				mock.ExpectRollback()
+				require.NoError(t, caller.Rollback())
+			}
+		})
+	}
+
+	t.Run("one credential update with two arguments and transactional outbox", func(t *testing.T) {
+		repo, mock := setup(t)
+		value, err := pq.StringArray(service.APIKeyQuotaManagedExtraKeys).Value()
+		require.NoError(t, err)
+		require.Len(t, service.APIKeyQuotaManagedExtraKeys, 13)
+		require.NotContains(t, value, service.QuotaScriptExtraKey)
+		changed := `type = 'apikey' AND credentials IS DISTINCT FROM \$1::jsonb`
+		update := `UPDATE accounts SET credentials = \$1::jsonb, extra = \(CASE .*ELSE extra END\) - CASE WHEN ` + changed +
+			regexp.QuoteMeta(" THEN '"+value.(string)+"'::text[] ELSE ARRAY[]::text[] END, ") +
+			"temp_unschedulable_until = CASE WHEN " + changed + " AND " + prefix + " THEN NULL ELSE temp_unschedulable_until END, " +
+			"temp_unschedulable_reason = CASE WHEN " + changed + " AND " + prefix + ` THEN NULL ELSE temp_unschedulable_reason END, .*WHERE id = \$2 AND deleted_at IS NULL`
+		for _, fail := range []bool{false, true} {
+			mock.ExpectBegin()
+			mock.ExpectExec(update).WithArgs(`{"api_key":"rotated"}`, int64(61)).WillReturnResult(sqlmock.NewResult(0, 1))
+			outbox := mock.ExpectExec("INSERT INTO scheduler_outbox").WithArgs(service.SchedulerOutboxEventAccountChanged, int64(61), nil, nil, sqlmock.AnyArg())
+			var wantErr error
+			if fail {
+				wantErr = errors.New("outbox failure")
+				outbox.WillReturnError(wantErr)
+				mock.ExpectRollback()
+			} else {
+				outbox.WillReturnResult(sqlmock.NewResult(1, 1))
+				mock.ExpectCommit()
+			}
+			require.ErrorIs(t, repo.UpdateCredentials(ctx, 61, map[string]any{"api_key": "rotated"}), wantErr)
+		}
 	})
 }

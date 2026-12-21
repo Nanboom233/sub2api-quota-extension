@@ -16,6 +16,7 @@ import (
 	"time"
 
 	"github.com/Wei-Shaw/sub2api/internal/config"
+	"github.com/Wei-Shaw/sub2api/internal/pkg/adminaccess"
 	infraerrors "github.com/Wei-Shaw/sub2api/internal/pkg/errors"
 	"github.com/Wei-Shaw/sub2api/internal/pkg/tlsfingerprint"
 	"github.com/stretchr/testify/require"
@@ -1561,4 +1562,126 @@ func TestUpstreamQuotaInFlightIdentityCASRejection(t *testing.T) {
 	_, err = billingSvc.ProbeAccount(context.Background(), 1)
 	require.ErrorIs(t, err, ErrUpstreamBillingProbeIdentityChanged)
 	require.NotContains(t, repo.accounts[1].Extra, APIKeyUsageUnsupportedIdentityExtraKey)
+}
+
+func TestPassiveGeminiUsageAuthorizationAndScriptIsolation(t *testing.T) {
+	var outboundHits atomic.Int32
+	server := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, _ *http.Request) {
+		outboundHits.Add(1)
+		w.WriteHeader(http.StatusInternalServerError)
+	}))
+	defer server.Close()
+
+	parentID := int64(701)
+	repo := &quotaAccountRepoFixture{
+		upstreamBillingProbeAccountRepo: &upstreamBillingProbeAccountRepo{
+			accounts: map[int64]*Account{
+				701: {
+					ID:           701,
+					Platform:     PlatformGemini,
+					Type:         AccountTypeAPIKey,
+					Status:       StatusError,
+					ErrorMessage: "keep-existing-error",
+					GroupIDs:     []int64{2},
+					Credentials: map[string]any{
+						"base_url": "https://generativelanguage.googleapis.com",
+						"api_key":  "AIza-official",
+						"tier_id":  "aistudio_free",
+					},
+					Extra: map[string]any{
+						QuotaScriptExtraKey: "function queryQuota(){ throw new Error('passive must never run script') }",
+					},
+				},
+				702: {
+					ID:              702,
+					Platform:        PlatformGemini,
+					Type:            AccountTypeAPIKey,
+					Status:          StatusActive,
+					GroupIDs:        []int64{1},
+					ParentAccountID: &parentID,
+					QuotaDimension:  "spark",
+					Credentials: map[string]any{
+						"base_url": "https://generativelanguage.googleapis.com",
+						"tier_id":  "aistudio_free",
+					},
+				},
+				703: {
+					ID:       703,
+					Platform: PlatformGemini,
+					Type:     AccountTypeAPIKey,
+					Status:   StatusActive,
+					GroupIDs: []int64{1},
+					Credentials: map[string]any{
+						"base_url": server.URL,
+						"api_key":  "AIza-relay",
+						"tier_id":  "aistudio_paid",
+					},
+					Extra: map[string]any{
+						QuotaScriptExtraKey: "function queryQuota(){ return { balance: 1 } }",
+					},
+				},
+			},
+		},
+	}
+
+	cfg := &config.Config{}
+	cfg.Security.URLAllowlist.AllowInsecureHTTP = true
+	cfg.Security.URLAllowlist.AllowPrivateHosts = true
+	svc := &AccountUsageService{
+		accountRepo:        repo,
+		usageLogRepo:       &usageBatchLogRepoStub{},
+		geminiQuotaService: NewGeminiQuotaService(&config.Config{}, nil),
+		upstreamHTTP:       &quotaHTTPFixture{client: server.Client()},
+		upstreamConfig:     cfg,
+	}
+
+	// 1. Official Gemini API-key passive usage reads local Gemini quota without running script, outbound HTTP, or clearing account error.
+	info, err := svc.GetPassiveUsage(context.Background(), 701)
+	require.NoError(t, err)
+	require.NotNil(t, info)
+	require.Equal(t, "passive", info.Source)
+	require.Empty(t, info.Error)
+	require.NotNil(t, info.GeminiProDaily)
+	require.NotNil(t, info.GeminiFlashDaily)
+	require.Zero(t, outboundHits.Load())
+	require.Equal(t, StatusError, repo.accounts[701].Status)
+	require.Equal(t, "keep-existing-error", repo.accounts[701].ErrorMessage)
+	require.NotContains(t, repo.accounts[701].Extra, APIKeyQuotaExhaustedExtraKey)
+
+	// 2. Scoped admin access enforces accounts.usage.read and parent=true checks on shadow accounts.
+	allowedCtx := adminaccess.WithPrincipal(context.Background(), &adminaccess.Principal{
+		Policy: adminaccess.Policy{
+			Rules: []adminaccess.Rule{{
+				Permissions:  []string{"accounts.usage.read"},
+				GroupIDs:     []int64{2},
+				AccountTypes: []string{AccountTypeAPIKey},
+				Platforms:    []string{PlatformGemini},
+			}},
+		},
+	})
+	scopedInfo, err := svc.GetPassiveUsage(allowedCtx, 701)
+	require.NoError(t, err)
+	require.Equal(t, "passive", scopedInfo.Source)
+
+	deniedParentCtx := adminaccess.WithPrincipal(context.Background(), &adminaccess.Principal{
+		Policy: adminaccess.Policy{
+			Rules: []adminaccess.Rule{{
+				Permissions:  []string{"accounts.usage.read"},
+				GroupIDs:     []int64{1},
+				AccountTypes: []string{AccountTypeAPIKey},
+				Platforms:    []string{PlatformGemini},
+			}},
+		},
+	})
+	_, err = svc.GetPassiveUsage(deniedParentCtx, 701)
+	require.Error(t, err)
+	require.Equal(t, "SCOPED_ACCOUNT_NOT_FOUND", infraerrors.Reason(err))
+	_, err = svc.GetPassiveUsage(deniedParentCtx, 702)
+	require.Error(t, err)
+	require.Equal(t, "SCOPED_ACCOUNT_NOT_FOUND", infraerrors.Reason(err))
+
+	// 3. Third-party Gemini API-key relays remain ineligible for passive usage and never run scripts on passive requests.
+	_, err = svc.GetPassiveUsage(context.Background(), 703)
+	require.ErrorContains(t, err, "passive usage only supported for Anthropic OAuth/SetupToken accounts")
+	require.Zero(t, outboundHits.Load())
 }
