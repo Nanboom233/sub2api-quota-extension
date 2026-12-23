@@ -3449,19 +3449,19 @@ index be01b6b..c9b3a67 100644
 +  return nativeRefreshKey
 +}
 diff --git a/frontend/src/views/admin/AccountsView.vue b/frontend/src/views/admin/AccountsView.vue
-index 6c79d92..53f52eb 100644
+index 329d1fa..7f8f19b 100644
 --- a/frontend/src/views/admin/AccountsView.vue
 +++ b/frontend/src/views/admin/AccountsView.vue
-@@ -336,7 +336,7 @@
-               :batched-usage-loading="usageBatchLoadingByAccountId[String(row.id)] === true"
+@@ -337,7 +337,7 @@
                :request-batched-usage="isDesktopViewport ? queueBatchedUsage : null"
                @account-updated="handleAccountUpdated"
+               @account-error="handleAccountError"
 -              @usage-loaded="handleAccountUsageLoaded(row.id, $event)"
 +              @usage-loaded="handleAccountUsageLoaded(row, $event)"
              />
            </template>
            <template #cell-proxy="{ row }">
-@@ -534,6 +534,7 @@ import ScheduledTestsPanel from '@/components/admin/account/ScheduledTestsPanel.
+@@ -535,6 +535,7 @@ import ScheduledTestsPanel from '@/components/admin/account/ScheduledTestsPanel.
  import type { SelectOption } from '@/components/common/Select.vue'
  import AccountStatusIndicator from '@/components/account/AccountStatusIndicator.vue'
  import AccountUsageCell from '@/components/account/AccountUsageCell.vue'
@@ -3469,7 +3469,7 @@ index 6c79d92..53f52eb 100644
  import AccountTodayStatsCell from '@/components/account/AccountTodayStatsCell.vue'
  import AccountGroupsCell from '@/components/account/AccountGroupsCell.vue'
  import AccountCapacityCell from '@/components/account/AccountCapacityCell.vue'
-@@ -544,7 +545,7 @@ import Icon from '@/components/icons/Icon.vue'
+@@ -545,7 +546,7 @@ import Icon from '@/components/icons/Icon.vue'
  import ErrorPassthroughRulesModal from '@/components/admin/ErrorPassthroughRulesModal.vue'
  import TLSFingerprintProfilesModal from '@/components/admin/TLSFingerprintProfilesModal.vue'
  import { fetchAllAccountIds } from '@/utils/accountSelection'
@@ -3478,7 +3478,7 @@ index 6c79d92..53f52eb 100644
  import { formatDateTime, formatRelativeTime } from '@/utils/format'
  import { proxyExpiryBadgeClass, proxyExpiryLabelKey } from '@/utils/proxyExpiry'
  import { extractApiErrorMessage } from '@/utils/apiError'
-@@ -807,6 +808,8 @@ const buildDefaultTodayStats = (): WindowStats => ({
+@@ -808,6 +809,8 @@ const buildDefaultTodayStats = (): WindowStats => ({
  })
 
  const accountSupportsBatchUsage = (account: Account) => {
@@ -3487,7 +3487,7 @@ index 6c79d92..53f52eb 100644
    if (account.platform === 'anthropic') {
      return account.type === 'oauth' || account.type === 'setup-token'
    }
-@@ -836,9 +839,12 @@ const setUsageBatchState = (accountID: number, usage: AccountUsageInfo | null, e
+@@ -837,9 +840,12 @@ const setUsageBatchState = (accountID: number, usage: AccountUsageInfo | null, e
    }
  }
 
@@ -3503,7 +3503,7 @@ index 6c79d92..53f52eb 100644
  }
 
  const flushQueuedUsageBatch = async () => {
-@@ -871,6 +877,8 @@ const flushQueuedUsageBatch = async () => {
+@@ -872,6 +878,8 @@ const flushQueuedUsageBatch = async () => {
        if ((usageBatchRequestTokenByAccountId.value[key] ?? 0) !== requestTokensByAccount[key]) {
          continue
        }
@@ -3512,7 +3512,7 @@ index 6c79d92..53f52eb 100644
        const usage = usageMap[key] ?? null
        nextUsage[key] = usage
        nextErrors[key] = errorMap[key] ?? null
-@@ -893,6 +901,8 @@ const flushQueuedUsageBatch = async () => {
+@@ -894,6 +902,8 @@ const flushQueuedUsageBatch = async () => {
        if ((usageBatchRequestTokenByAccountId.value[key] ?? 0) !== requestTokensByAccount[key]) {
          continue
        }
@@ -3521,7 +3521,7 @@ index 6c79d92..53f52eb 100644
        nextErrors[key] = 'Failed'
        nextLoading[key] = false
      }
-@@ -903,34 +913,35 @@ const flushQueuedUsageBatch = async () => {
+@@ -904,34 +914,35 @@ const flushQueuedUsageBatch = async () => {
  }
 
  const queueBatchedUsage = (account: Account, options?: { force?: boolean }) => {

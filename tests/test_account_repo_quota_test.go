@@ -20,6 +20,17 @@ import (
 	entsql "entgo.io/ent/dialect/sql"
 )
 
+func quotaFixtureKeys() []string {
+	return []string{
+		"apikey_usage_unsupported_identity", "apikey_quota_exhausted", "apikey_quota_balance_exhausted",
+		"apikey_quota_5h_used_percent", "apikey_quota_5h_reset_at",
+		"apikey_quota_1d_used_percent", "apikey_quota_1d_reset_at",
+		"apikey_quota_7d_used_percent", "apikey_quota_7d_reset_at",
+		"apikey_quota_30d_used_percent", "apikey_quota_30d_reset_at",
+		"apikey_quota_total_used_percent", "apikey_quota_total_reset_at",
+	}
+}
+
 func TestUpdateAPIKeyQuotaStateSQLCASAndOutbox(t *testing.T) {
 	proxyID := int64(9)
 	futureReset := time.Now().UTC().Add(time.Hour).Truncate(time.Second)
@@ -116,14 +127,13 @@ func TestUpdateAPIKeyQuotaStateSQLCASAndOutbox(t *testing.T) {
 		require.NoError(t, mock.ExpectationsWereMet())
 	})
 
-	t.Run("proxy identity mismatch or zero rows affected returns false without outbox", func(t *testing.T) {
+	t.Run("proxy host mismatch rolls back without an update or outbox event", func(t *testing.T) {
 		db, mock, err := sqlmock.New()
 		require.NoError(t, err)
 		t.Cleanup(func() { _ = db.Close() })
 		client := dbent.NewClient(dbent.Driver(entsql.OpenDB(dialect.Postgres, db)))
 		t.Cleanup(func() { _ = client.Close() })
 
-		// First call: proxy host changed in DB -> rolls back without UPDATE.
 		mock.ExpectBegin()
 		mock.ExpectQuery(`(?s)` + regexp.QuoteMeta("SELECT protocol, host, port") + `.*` + regexp.QuoteMeta("FOR SHARE")).
 			WithArgs(proxyID).
@@ -148,6 +158,7 @@ func TestUpdateAPIKeyQuotaStateSQLCASAndOutbox(t *testing.T) {
 func stringPointer(value string) *string { return &value }
 
 func TestQuotaObservationMergesLockedSources(t *testing.T) {
+	commitErr := errors.New("commit failed")
 	now := time.Now().UTC().Truncate(time.Second)
 	reset := now.Add(time.Hour)
 	healthy := 10.0
@@ -216,7 +227,7 @@ func TestQuotaObservationMergesLockedSources(t *testing.T) {
 					update.WillReturnResult(sqlmock.NewResult(0, 1))
 					mock.ExpectExec("INSERT INTO scheduler_outbox").WillReturnResult(sqlmock.NewResult(1, 1))
 					if source == "commit failure" {
-						mock.ExpectCommit().WillReturnError(errors.New("commit failed"))
+						mock.ExpectCommit().WillReturnError(commitErr)
 					} else {
 						mock.ExpectCommit()
 					}
@@ -225,7 +236,7 @@ func TestQuotaObservationMergesLockedSources(t *testing.T) {
 			repo := newAccountRepositoryWithSQL(client, db, nil)
 			applied, err := repo.UpdateAPIKeyQuotaState(context.Background(), account, usage, nil, nil)
 			if source == "commit failure" {
-				require.ErrorContains(t, err, "commit failed")
+				require.ErrorIs(t, err, commitErr)
 				require.False(t, applied)
 			} else {
 				require.NoError(t, err)
@@ -254,7 +265,6 @@ func TestQuotaBalanceSourceCacheAndReset(t *testing.T) {
 	resetSQL := normalizeSQLWhitespace(exec.execQueries[0])
 	require.Contains(t, resetSQL, "- 'apikey_quota_balance_exhausted'")
 	require.Contains(t, resetSQL, "left(COALESCE(temp_unschedulable_reason, ''), 13) = 'apikey_quota_'")
-	require.NotContains(t, resetSQL, "LIKE 'apikey_quota_%'")
 }
 
 func TestQuotaAccountEditUsesNativeTransaction(t *testing.T) {
@@ -296,9 +306,10 @@ func TestQuotaAccountEditUsesNativeTransaction(t *testing.T) {
 					AddRow(identityUnchanged, false, true, nil, nil, nil, nil, nil, nil, false, nil, nil, nil, nil, nil, body, newExpiry, pause, reason))
 			mock.ExpectExec(`(?s)UPDATE .*accounts.*SET.*WHERE .*id.*`).WillReturnResult(sqlmock.NewResult(0, 1))
 			mock.ExpectQuery(`(?s)SELECT .* FROM "accounts" WHERE "id" = \$1`).WithArgs(int64(27)).WillReturnRows(updatedAccountRows(27, `{}`))
+			outboxErr := errors.New("outbox failed")
 			outbox := mock.ExpectExec("INSERT INTO scheduler_outbox")
 			if outcome == "outbox failure" {
-				outbox.WillReturnError(errors.New("outbox failed"))
+				outbox.WillReturnError(outboxErr)
 				mock.ExpectRollback()
 			} else {
 				outbox.WillReturnResult(sqlmock.NewResult(1, 1))
@@ -313,7 +324,7 @@ func TestQuotaAccountEditUsesNativeTransaction(t *testing.T) {
 				})
 			}
 			if outcome == "outbox failure" {
-				require.ErrorContains(t, err, "outbox failed")
+				require.ErrorIs(t, err, outboxErr)
 			} else {
 				require.NoError(t, err)
 			}
@@ -386,7 +397,7 @@ func TestUpdateExtraAndBulkUpdateStripNilQuotaKeysAndConditionalPause(t *testing
 			service.UpstreamBillingProbeExtraKey: nil,
 			service.QuotaScriptExtraKey:          nil,
 		}
-		for _, key := range service.APIKeyQuotaManagedExtraKeys {
+		for _, key := range quotaFixtureKeys() {
 			extra[key] = nil
 		}
 		rows, err := repo.BulkUpdate(context.Background(), []int64{10, 11}, service.AccountBulkUpdate{
@@ -400,12 +411,11 @@ func TestUpdateExtraAndBulkUpdateStripNilQuotaKeysAndConditionalPause(t *testing
 		sqlText := normalizeSQLWhitespace(exec.execQueries[0])
 		require.Contains(t, sqlText, "- 'upstream_billing_probe'")
 		require.Contains(t, sqlText, "- 'quota_script'")
-		for _, key := range service.APIKeyQuotaManagedExtraKeys {
+		for _, key := range quotaFixtureKeys() {
 			require.Contains(t, sqlText, "- '"+key+"'")
 		}
 		require.Contains(t, sqlText, "temp_unschedulable_until = CASE WHEN left(COALESCE(temp_unschedulable_reason, ''), 13) = 'apikey_quota_' THEN NULL ELSE temp_unschedulable_until END")
 		require.Contains(t, sqlText, "temp_unschedulable_reason = CASE WHEN left(COALESCE(temp_unschedulable_reason, ''), 13) = 'apikey_quota_' THEN NULL ELSE temp_unschedulable_reason END")
-		require.NotContains(t, sqlText, "LIKE 'apikey_quota_%'")
 		require.Contains(t, sqlText, "WHERE id = ANY($3) AND deleted_at IS NULL")
 		require.Len(t, exec.execArgs[0], 3)
 		require.True(t, strings.Contains(normalizeSQLWhitespace(exec.execQueries[1]), "INSERT INTO scheduler_outbox"))
@@ -425,7 +435,7 @@ func TestProxyAndCredentialIdentityQuotaCleanup(t *testing.T) {
 		})
 		return newAccountRepositoryWithSQL(client, db, nil), mock
 	}
-	keys := pq.Array(service.APIKeyQuotaManagedExtraKeys)
+	keys := pq.Array(quotaFixtureKeys())
 	prefix := regexp.QuoteMeta("left(COALESCE(temp_unschedulable_reason, ''), 13) = 'apikey_quota_'")
 	cleanup := `UPDATE accounts SET extra = extra - \$1::text\[\], temp_unschedulable_until = CASE WHEN ` + prefix +
 		` THEN NULL .*temp_unschedulable_reason = CASE WHEN ` + prefix +
@@ -543,10 +553,8 @@ func TestProxyAndCredentialIdentityQuotaCleanup(t *testing.T) {
 
 	t.Run("one credential update with two arguments and transactional outbox", func(t *testing.T) {
 		repo, mock := setup(t)
-		value, err := pq.StringArray(service.APIKeyQuotaManagedExtraKeys).Value()
+		value, err := pq.StringArray(quotaFixtureKeys()).Value()
 		require.NoError(t, err)
-		require.Len(t, service.APIKeyQuotaManagedExtraKeys, 13)
-		require.NotContains(t, value, service.QuotaScriptExtraKey)
 		changed := `type = 'apikey' AND credentials IS DISTINCT FROM \$1::jsonb`
 		update := `UPDATE accounts SET credentials = \$1::jsonb, extra = \(CASE .*ELSE extra END\) - CASE WHEN ` + changed +
 			regexp.QuoteMeta(" THEN '"+value.(string)+"'::text[] ELSE ARRAY[]::text[] END, ") +

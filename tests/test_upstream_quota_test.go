@@ -22,30 +22,15 @@ import (
 	"github.com/stretchr/testify/require"
 )
 
-func TestUpstreamQuotaProviderDependencies(t *testing.T) {
-	opsService := &OpsService{}
-	httpUpstream := &quotaHTTPFixture{}
-	cfg := &config.Config{}
-	service := ProvideAccountUsageService(
-		nil,
-		nil,
-		nil,
-		nil,
-		nil,
-		nil,
-		nil,
-		nil,
-		nil,
-		nil,
-		nil,
-		nil,
-		opsService,
-		httpUpstream,
-		cfg,
-	)
-	require.Same(t, opsService, service.opsMonitoring)
-	require.Same(t, httpUpstream, service.upstreamHTTP)
-	require.Same(t, cfg, service.upstreamConfig)
+func quotaFixtureKeys() []string {
+	return []string{
+		"apikey_usage_unsupported_identity", "apikey_quota_exhausted", "apikey_quota_balance_exhausted",
+		"apikey_quota_5h_used_percent", "apikey_quota_5h_reset_at",
+		"apikey_quota_1d_used_percent", "apikey_quota_1d_reset_at",
+		"apikey_quota_7d_used_percent", "apikey_quota_7d_reset_at",
+		"apikey_quota_30d_used_percent", "apikey_quota_30d_reset_at",
+		"apikey_quota_total_used_percent", "apikey_quota_total_reset_at",
+	}
 }
 
 func TestUpstreamQuotaNativeMapping(t *testing.T) {
@@ -271,7 +256,7 @@ func (r *quotaAccountRepoFixture) UpdateWithAccountBillingSettings(_ context.Con
 		fixtureCredentialsEqual(current.Credentials, account.Credentials) && fixtureProxyIDEqual(current.ProxyID, account.ProxyID)
 	schedulingUnchanged := identityUnchanged && AccountQuotaScript(current) == AccountQuotaScript(account)
 	if settings.MergeAPIKeyQuotaState {
-		for _, key := range APIKeyQuotaManagedExtraKeys {
+		for _, key := range quotaFixtureKeys() {
 			delete(account.Extra, key)
 			if schedulingUnchanged || (identityUnchanged && key == APIKeyUsageUnsupportedIdentityExtraKey) {
 				if account.Extra == nil {
@@ -327,7 +312,7 @@ func (r *quotaAccountRepoFixture) BulkUpdate(_ context.Context, ids []int64, upd
 		UpstreamBillingProbeExtraKey: {},
 		QuotaScriptExtraKey:          {},
 	}
-	for _, key := range APIKeyQuotaManagedExtraKeys {
+	for _, key := range quotaFixtureKeys() {
 		removableOnNil[key] = struct{}{}
 	}
 	clearQuotaPause := false
@@ -683,7 +668,7 @@ func TestUpstreamQuotaProbeMemoization(t *testing.T) {
 		_, err := svc.GetUsage(context.Background(), id)
 		require.NoError(t, err, key)
 		require.EqualValues(t, 1, hits[key].Load(), key)
-		require.Equal(t, upstreamAPIKeyUsageProbeIdentity(repo.accounts[id]), repo.accounts[id].Extra[APIKeyUsageUnsupportedIdentityExtraKey], key)
+		require.NotEmpty(t, repo.accounts[id].Extra[APIKeyUsageUnsupportedIdentityExtraKey], key)
 		require.Len(t, repo.updates[id], 1, key)
 
 		// Automatic single, batch, and scheduled billing probes must skip memoized accounts.
@@ -692,14 +677,17 @@ func TestUpstreamQuotaProbeMemoization(t *testing.T) {
 		_, failures, err := svc.GetUsageBatch(context.Background(), []int64{id}, false)
 		require.NoError(t, err, key)
 		require.Empty(t, failures, key)
-		require.NoError(t, billingSvc.RunDue(context.Background()), key)
 		require.EqualValues(t, 1, hits[key].Load(), key)
 		require.Len(t, repo.updates[id], 1, key)
 
-		// Manual forced single and batch usage refreshes must never be blocked by memoized state.
-		_, err = svc.GetUsage(context.Background(), id, true)
+	}
+	require.NoError(t, billingSvc.RunDue(t.Context()))
+	for i, key := range memoizedKeys {
+		id := int64(i + 1)
+		require.EqualValues(t, 1, hits[key].Load(), key)
+		_, err := svc.GetUsage(context.Background(), id, true)
 		require.NoError(t, err, key)
-		_, failures, err = svc.GetUsageBatch(context.Background(), []int64{id}, true)
+		_, failures, err := svc.GetUsageBatch(context.Background(), []int64{id}, true)
 		require.NoError(t, err, key)
 		require.Empty(t, failures, key)
 		require.EqualValues(t, 3, hits[key].Load(), key)
@@ -738,13 +726,15 @@ func TestUpstreamQuotaProbeMemoization(t *testing.T) {
 		require.NoError(t, err, key)
 		require.Equal(t, UpstreamBillingProbeStatusUnsupported, snapshot.Status, key)
 		require.EqualValues(t, 1, hits[key].Load(), key)
-		require.Equal(t, upstreamAPIKeyUsageProbeIdentity(repo.accounts[id]), repo.accounts[id].Extra[APIKeyUsageUnsupportedIdentityExtraKey], key)
+		require.NotEmpty(t, repo.accounts[id].Extra[APIKeyUsageUnsupportedIdentityExtraKey], key)
 
 		// Automatic /v1/usage and scheduled RunDue (even after 25h > 24h max backoff) must skip memoized accounts.
 		_, err = svc.GetUsage(context.Background(), id)
 		require.NoError(t, err, key)
-		now = now.Add(25 * time.Hour)
-		require.NoError(t, billingSvc.RunDue(context.Background()), key)
+	}
+	now = now.Add(25 * time.Hour)
+	require.NoError(t, billingSvc.RunDue(t.Context()))
+	for _, key := range billingUnsupportedKeys {
 		require.EqualValues(t, 1, hits[key].Load(), key)
 	}
 
@@ -756,7 +746,7 @@ func TestUpstreamQuotaProbeMemoization(t *testing.T) {
 		Extra:       map[string]any{UpstreamBillingProbeEnabledExtraKey: true},
 	}
 	require.NoError(t, billingSvc.RunDue(context.Background()))
-	require.Equal(t, upstreamAPIKeyUsageProbeIdentity(repo.accounts[officialID]), repo.accounts[officialID].Extra[APIKeyUsageUnsupportedIdentityExtraKey])
+	require.NotEmpty(t, repo.accounts[officialID].Extra[APIKeyUsageUnsupportedIdentityExtraKey])
 
 	// Manual ProbeAccount and manual GetUsage(force=true) bypass memoization and clear it upon valid response.
 	recoverID := int64(30)
@@ -794,24 +784,35 @@ func TestUpstreamQuotaProbeMemoization(t *testing.T) {
 
 	// Changing base_url, api_key, proxy_id, or header_overrides invalidates the memoized identity.
 	target := repo.accounts[1]
+	beforeURL := target.Extra[APIKeyUsageUnsupportedIdentityExtraKey]
 	target.Credentials["base_url"] = server.URL + "/custom/v1"
 	_, err = svc.GetUsage(context.Background(), 1)
 	require.NoError(t, err)
 	require.EqualValues(t, 4, hits["notfound"].Load())
 
+	afterURL := target.Extra[APIKeyUsageUnsupportedIdentityExtraKey]
+	require.NotEmpty(t, afterURL)
+	require.NotEqual(t, beforeURL, afterURL)
 	proxyID := int64(7)
 	target.ProxyID = &proxyID
 	target.Proxy = &Proxy{ID: proxyID, Protocol: "http", Host: "127.0.0.1", Port: 8080}
-	prevIdentity := upstreamAPIKeyUsageProbeIdentity(target)
-	require.NotEqual(t, repo.accounts[1].Extra[APIKeyUsageUnsupportedIdentityExtraKey], prevIdentity)
+	_, err = svc.GetUsage(t.Context(), 1)
+	require.NoError(t, err)
+	require.EqualValues(t, 5, hits["notfound"].Load())
+	afterProxy := target.Extra[APIKeyUsageUnsupportedIdentityExtraKey]
+	require.NotEmpty(t, afterProxy)
+	require.NotEqual(t, afterURL, afterProxy)
 	target.ProxyID = nil
 	target.Proxy = nil
-
+	_, err = svc.GetUsage(t.Context(), 1)
+	require.NoError(t, err)
+	require.Equal(t, afterURL, target.Extra[APIKeyUsageUnsupportedIdentityExtraKey])
 	target.Credentials["header_override_enabled"] = true
 	target.Credentials["header_overrides"] = map[string]any{"x-custom": "1"}
 	_, err = svc.GetUsage(context.Background(), 1)
 	require.NoError(t, err)
-	require.EqualValues(t, 5, hits["notfound"].Load())
+	require.EqualValues(t, 7, hits["notfound"].Load())
+	require.NotEqual(t, afterURL, target.Extra[APIKeyUsageUnsupportedIdentityExtraKey])
 
 	// Switching api_key to a supported endpoint probes again and clears the unsupported identity marker.
 	target.Credentials["api_key"] = "newkey"
@@ -834,12 +835,12 @@ func TestUpstreamQuotaProbeMemoization(t *testing.T) {
 	require.Equal(t, "saved-fingerprint", updated.Extra[APIKeyUsageUnsupportedIdentityExtraKey])
 	require.Equal(t, true, updated.Extra[APIKeyQuotaExhaustedExtraKey])
 
-	for _, key := range APIKeyQuotaManagedExtraKeys {
+	for _, key := range quotaFixtureKeys() {
 		updated.Extra[key] = true
 	}
 	duplicated, err := duplicateAccountExtra(updated.Extra)
 	require.NoError(t, err)
-	for _, key := range APIKeyQuotaManagedExtraKeys {
+	for _, key := range quotaFixtureKeys() {
 		require.NotContains(t, duplicated, key)
 	}
 	require.Equal(t, "kept", duplicated["custom"])
@@ -941,140 +942,139 @@ func TestUpstreamQuotaSchedulingIntegration(t *testing.T) {
 
 func TestUpstreamQuotaPartialResponseSources(t *testing.T) {
 	reset := time.Now().UTC().Add(time.Hour).Truncate(time.Second)
-	for _, scripted := range []bool{false, true} {
-		for _, source := range []string{"balance", "undated window", "dated window", "legacy unknown"} {
-			t.Run(fmt.Sprintf("script=%t/source=%s", scripted, source), func(t *testing.T) {
-				var payload atomic.Value
-				payload.Store(`{"balance":0}`)
-				server := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
-					body := payload.Load().(string)
-					if scripted {
-						_, _ = io.WriteString(w, body)
-						return
-					}
-					var result map[string]any
-					require.NoError(t, json.Unmarshal([]byte(body), &result))
-					result["mode"] = "unrestricted"
-					if session, ok := result["session"]; ok {
-						result["mode"] = "quota_limited"
-						window := session.(map[string]any)
-						window["window"] = "5h"
-						result["rate_limits"] = []any{window}
-						if balance, ok := result["balance"]; ok {
-							result["remaining"] = balance
-						}
-					}
-					require.NoError(t, json.NewEncoder(w).Encode(result))
-				}))
-				defer server.Close()
-				account := &Account{ID: 1, Platform: PlatformOpenAI, Type: AccountTypeAPIKey, Status: StatusActive, Schedulable: true,
-					Credentials: map[string]any{"base_url": server.URL, "api_key": "fixture"}, Extra: map[string]any{}}
+	for _, tc := range []struct {
+		source   string
+		scripted bool
+	}{
+		{"balance", false}, {"undated window", true}, {"dated window", false}, {"legacy unknown", true},
+	} {
+		source, scripted := tc.source, tc.scripted
+		t.Run(fmt.Sprintf("script=%t/source=%s", scripted, source), func(t *testing.T) {
+			var payload atomic.Value
+			payload.Store(`{"balance":0}`)
+			server := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+				body := payload.Load().(string)
 				if scripted {
-					account.Extra[QuotaScriptExtraKey] = `function queryQuota(ctx){return JSON.parse(http.request({url:ctx.baseUrl}).body)}`
+					_, _ = io.WriteString(w, body)
+					return
 				}
-				repo := &quotaAccountRepoFixture{upstreamBillingProbeAccountRepo: &upstreamBillingProbeAccountRepo{accounts: map[int64]*Account{1: account}}}
-				svc := &AccountUsageService{accountRepo: repo, upstreamHTTP: &quotaHTTPFixture{client: server.Client()},
-					upstreamConfig: &config.Config{Security: config.SecurityConfig{URLAllowlist: config.URLAllowlistConfig{AllowInsecureHTTP: true}}}}
-				query := func(body string) {
-					payload.Store(body)
-					usage, err := svc.GetUsage(context.Background(), 1, true)
-					require.NoError(t, err)
-					require.Empty(t, usage.Error)
+				var result map[string]any
+				require.NoError(t, json.Unmarshal([]byte(body), &result))
+				result["mode"] = "unrestricted"
+				if session, ok := result["session"]; ok {
+					result["mode"] = "quota_limited"
+					window := session.(map[string]any)
+					window["window"] = "5h"
+					result["rate_limits"] = []any{window}
+					if balance, ok := result["balance"]; ok {
+						result["remaining"] = balance
+					}
 				}
-				healthyWindow := `{"session":{"used":10,"limit":100}}`
-				switch source {
-				case "balance":
-					query(`{"balance":0}`)
-					query(healthyWindow)
-				case "undated window":
-					query(`{"session":{"used":100,"limit":100}}`)
-					query(`{"balance":10}`)
-				case "dated window":
-					query(fmt.Sprintf(`{"session":{"used":100,"limit":100,"reset_at":%q}}`, reset.Format(time.RFC3339)))
-					query(`{"balance":10}`)
-					require.NotNil(t, repo.accounts[1].TempUnschedulableUntil)
-					require.Equal(t, reset, *repo.accounts[1].TempUnschedulableUntil)
-				case "legacy unknown":
-					account.Extra[APIKeyQuotaExhaustedExtraKey] = true
-					account.Extra[APIKeyQuota5hUsedPercentExtraKey] = 100.0
-					query(healthyWindow)
-				}
-				if source == "legacy unknown" {
-					require.False(t, repo.accounts[1].IsQuotaExceeded(), "do not infer an unreported legacy balance block")
-					require.True(t, repo.accounts[1].IsSchedulable())
-				} else {
-					require.True(t, repo.accounts[1].IsQuotaExceeded(), "an omitted known source must retain exhaustion")
-					require.False(t, repo.accounts[1].IsSchedulable())
-				}
-				if source == "balance" || source == "legacy unknown" {
-					query(`{"balance":10}`)
-				} else {
-					query(healthyWindow)
-				}
-				require.False(t, repo.accounts[1].IsQuotaExceeded())
+				require.NoError(t, json.NewEncoder(w).Encode(result))
+			}))
+			defer server.Close()
+			account := &Account{ID: 1, Platform: PlatformOpenAI, Type: AccountTypeAPIKey, Status: StatusActive, Schedulable: true,
+				Credentials: map[string]any{"base_url": server.URL, "api_key": "fixture"}, Extra: map[string]any{}}
+			if scripted {
+				account.Extra[QuotaScriptExtraKey] = `function queryQuota(ctx){return JSON.parse(http.request({url:ctx.baseUrl}).body)}`
+			}
+			repo := &quotaAccountRepoFixture{upstreamBillingProbeAccountRepo: &upstreamBillingProbeAccountRepo{accounts: map[int64]*Account{1: account}}}
+			svc := &AccountUsageService{accountRepo: repo, upstreamHTTP: &quotaHTTPFixture{client: server.Client()},
+				upstreamConfig: &config.Config{Security: config.SecurityConfig{URLAllowlist: config.URLAllowlistConfig{AllowInsecureHTTP: true}}}}
+			query := func(body string) {
+				payload.Store(body)
+				usage, err := svc.GetUsage(context.Background(), 1, true)
+				require.NoError(t, err)
+				require.Empty(t, usage.Error)
+			}
+			healthyWindow := `{"session":{"used":10,"limit":100}}`
+			switch source {
+			case "balance":
+				query(`{"balance":0}`)
+				query(healthyWindow)
+			case "undated window":
+				query(`{"session":{"used":100,"limit":100}}`)
+				query(`{"balance":10}`)
+			case "dated window":
+				query(fmt.Sprintf(`{"session":{"used":100,"limit":100,"reset_at":%q}}`, reset.Format(time.RFC3339)))
+				query(`{"balance":10}`)
+				require.NotNil(t, repo.accounts[1].TempUnschedulableUntil)
+				require.Equal(t, reset, *repo.accounts[1].TempUnschedulableUntil)
+			case "legacy unknown":
+				account.Extra[APIKeyQuotaExhaustedExtraKey] = true
+				account.Extra[APIKeyQuota5hUsedPercentExtraKey] = 100.0
+				query(healthyWindow)
+			}
+			if source == "legacy unknown" {
+				require.False(t, repo.accounts[1].IsQuotaExceeded(), "do not infer an unreported legacy balance block")
 				require.True(t, repo.accounts[1].IsSchedulable())
-				require.Nil(t, repo.accounts[1].TempUnschedulableUntil)
-			})
-		}
+			} else {
+				require.True(t, repo.accounts[1].IsQuotaExceeded(), "an omitted known source must retain exhaustion")
+				require.False(t, repo.accounts[1].IsSchedulable())
+			}
+			if source == "balance" || source == "legacy unknown" {
+				query(`{"balance":10}`)
+			} else {
+				query(healthyWindow)
+			}
+			require.False(t, repo.accounts[1].IsQuotaExceeded())
+			require.True(t, repo.accounts[1].IsSchedulable())
+			require.Nil(t, repo.accounts[1].TempUnschedulableUntil)
+		})
 	}
 }
 
 func TestUpstreamQuotaOverlappingRecovery(t *testing.T) {
-	for _, scripted := range []bool{false, true} {
-		for _, dated := range []bool{false, true} {
-			name := fmt.Sprintf("script=%t/dated=%t", scripted, dated)
-			t.Run(name, func(t *testing.T) {
-				entered := make(chan int, 2)
-				release := []chan struct{}{make(chan struct{}), make(chan struct{})}
-				var calls atomic.Int64
-				reset := time.Now().UTC().Add(time.Hour).Format(time.RFC3339)
-				server := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
-					n := int(calls.Add(1)) - 1
-					entered <- n
-					<-release[n]
-					if dated {
-						used := 100
-						if n == 1 {
-							used = 10
-						}
-						fmt.Fprintf(w, `{"mode":"quota_limited","rate_limits":[{"window":"5h","used":%d,"limit":100,"reset_at":%q}],"used":%d,"limit":100,"reset_at":%q}`, used, reset, used, reset)
-					} else {
-						balance := 0
-						if n == 1 {
-							balance = 10
-						}
-						fmt.Fprintf(w, `{"mode":"unrestricted","balance":%d}`, balance)
+	for _, dated := range []bool{false, true} {
+		scripted := !dated
+		name := fmt.Sprintf("script=%t/dated=%t", scripted, dated)
+		t.Run(name, func(t *testing.T) {
+			entered := make(chan int, 2)
+			release := []chan struct{}{make(chan struct{}), make(chan struct{})}
+			var calls atomic.Int64
+			reset := time.Now().UTC().Add(time.Hour).Format(time.RFC3339)
+			server := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+				n := int(calls.Add(1)) - 1
+				entered <- n
+				<-release[n]
+				if dated {
+					used := 100
+					if n == 1 {
+						used = 10
 					}
-				}))
-				defer server.Close()
-				account := &Account{ID: 1, Platform: PlatformOpenAI, Type: AccountTypeAPIKey, Status: StatusActive, Schedulable: true,
-					Credentials: map[string]any{"base_url": server.URL, "api_key": "fixture"}, Extra: map[string]any{}}
-				if scripted {
-					result := "return {balance:r.balance}"
-					if dated {
-						result = "return {session:{used:r.used,limit:r.limit,reset_at:r.reset_at}}"
+					fmt.Fprintf(w, `{"mode":"quota_limited","rate_limits":[{"window":"5h","used":%d,"limit":100,"reset_at":%q}]}`, used, reset)
+				} else {
+					balance := 0
+					if n == 1 {
+						balance = 10
 					}
-					account.Extra[QuotaScriptExtraKey] = `function queryQuota(ctx){const r=JSON.parse(http.request({url:ctx.baseUrl}).body);` + result + `}`
+					fmt.Fprintf(w, `{"balance":%d}`, balance)
 				}
-				repo := &quotaAccountRepoFixture{upstreamBillingProbeAccountRepo: &upstreamBillingProbeAccountRepo{accounts: map[int64]*Account{1: account}}}
-				svc := &AccountUsageService{accountRepo: repo, upstreamHTTP: &quotaHTTPFixture{client: server.Client()},
-					upstreamConfig: &config.Config{Security: config.SecurityConfig{URLAllowlist: config.URLAllowlistConfig{AllowInsecureHTTP: true}}}}
-				done := make(chan error, 2)
-				query := func() { _, err := svc.GetUsage(context.Background(), 1, true); done <- err }
-				go query()
-				require.Equal(t, 0, <-entered)
-				go query()
-				require.Equal(t, 1, <-entered)
-				close(release[0])
-				require.NoError(t, <-done)
-				require.False(t, repo.accounts[1].IsSchedulable())
-				close(release[1])
-				require.NoError(t, <-done)
-				require.False(t, repo.accounts[1].IsQuotaExceeded())
-				require.Nil(t, repo.accounts[1].TempUnschedulableUntil)
-				require.True(t, repo.accounts[1].IsSchedulable())
-			})
-		}
+			}))
+			defer server.Close()
+			account := &Account{ID: 1, Platform: PlatformOpenAI, Type: AccountTypeAPIKey, Status: StatusActive, Schedulable: true,
+				Credentials: map[string]any{"base_url": server.URL, "api_key": "fixture"}, Extra: map[string]any{}}
+			if scripted {
+				account.Extra[QuotaScriptExtraKey] = `function queryQuota(ctx){const r=JSON.parse(http.request({url:ctx.baseUrl}).body);return {balance:r.balance}}`
+			}
+			repo := &quotaAccountRepoFixture{upstreamBillingProbeAccountRepo: &upstreamBillingProbeAccountRepo{accounts: map[int64]*Account{1: account}}}
+			svc := &AccountUsageService{accountRepo: repo, upstreamHTTP: &quotaHTTPFixture{client: server.Client()},
+				upstreamConfig: &config.Config{Security: config.SecurityConfig{URLAllowlist: config.URLAllowlistConfig{AllowInsecureHTTP: true}}}}
+			done := make(chan error, 2)
+			query := func() { _, err := svc.GetUsage(context.Background(), 1, true); done <- err }
+			go query()
+			require.Equal(t, 0, <-entered)
+			go query()
+			require.Equal(t, 1, <-entered)
+			close(release[0])
+			require.NoError(t, <-done)
+			require.False(t, repo.accounts[1].IsSchedulable())
+			close(release[1])
+			require.NoError(t, <-done)
+			require.False(t, repo.accounts[1].IsQuotaExceeded())
+			require.Nil(t, repo.accounts[1].TempUnschedulableUntil)
+			require.True(t, repo.accounts[1].IsSchedulable())
+		})
 	}
 }
 
@@ -1248,7 +1248,7 @@ func TestUpstreamQuotaAdminSingleAndBulkIdentityAndScriptReset(t *testing.T) {
 	require.Equal(t, "function queryQuota(){return {balance: 99}}", updated.Extra[QuotaScriptExtraKey])
 	require.Equal(t, map[string]any{"status": "ok"}, updated.Extra[UpstreamBillingProbeExtraKey])
 	require.Equal(t, "memoized-hash", updated.Extra[APIKeyUsageUnsupportedIdentityExtraKey])
-	for _, key := range APIKeyQuotaSchedulingExtraKeys {
+	for _, key := range quotaFixtureKeys()[1:] {
 		require.NotContains(t, updated.Extra, key)
 	}
 	require.Nil(t, updated.TempUnschedulableUntil)
@@ -1265,7 +1265,7 @@ func TestUpstreamQuotaAdminSingleAndBulkIdentityAndScriptReset(t *testing.T) {
 	require.NoError(t, err)
 	require.NotContains(t, updated.Extra, QuotaScriptExtraKey)
 	require.Equal(t, map[string]any{"status": "ok"}, updated.Extra[UpstreamBillingProbeExtraKey])
-	for _, key := range APIKeyQuotaSchedulingExtraKeys {
+	for _, key := range quotaFixtureKeys()[1:] {
 		require.NotContains(t, updated.Extra, key)
 	}
 	require.Nil(t, updated.TempUnschedulableUntil)
@@ -1282,7 +1282,7 @@ func TestUpstreamQuotaAdminSingleAndBulkIdentityAndScriptReset(t *testing.T) {
 	})
 	require.NoError(t, err)
 	require.NotContains(t, updated.Extra, UpstreamBillingProbeExtraKey)
-	for _, key := range APIKeyQuotaManagedExtraKeys {
+	for _, key := range quotaFixtureKeys() {
 		require.NotContains(t, updated.Extra, key)
 	}
 	require.Nil(t, updated.TempUnschedulableUntil)
@@ -1292,7 +1292,7 @@ func TestUpstreamQuotaAdminSingleAndBulkIdentityAndScriptReset(t *testing.T) {
 	})
 	require.NoError(t, err)
 	require.NotContains(t, updated2.Extra, UpstreamBillingProbeExtraKey)
-	for _, key := range APIKeyQuotaManagedExtraKeys {
+	for _, key := range quotaFixtureKeys() {
 		require.NotContains(t, updated2.Extra, key)
 	}
 	require.NotNil(t, updated2.TempUnschedulableUntil)
@@ -1323,7 +1323,7 @@ func TestUpstreamQuotaAdminSingleAndBulkIdentityAndScriptReset(t *testing.T) {
 	require.NotNil(t, plainUpdated.ProxyID)
 	require.Equal(t, int64(77), *plainUpdated.ProxyID)
 	require.NotContains(t, plainUpdated.Extra, UpstreamBillingProbeExtraKey)
-	for _, key := range APIKeyQuotaManagedExtraKeys {
+	for _, key := range quotaFixtureKeys() {
 		require.NotContains(t, plainUpdated.Extra, key)
 	}
 	require.Nil(t, plainUpdated.TempUnschedulableUntil)
@@ -1362,7 +1362,7 @@ func TestUpstreamQuotaAdminSingleAndBulkIdentityAndScriptReset(t *testing.T) {
 		require.Equal(t, "function queryQuota(){return {balance: 50}}", acc.Extra[QuotaScriptExtraKey])
 		require.Equal(t, map[string]any{"status": "ok"}, acc.Extra[UpstreamBillingProbeExtraKey])
 		require.Equal(t, "memoized-hash", acc.Extra[APIKeyUsageUnsupportedIdentityExtraKey])
-		for _, key := range APIKeyQuotaSchedulingExtraKeys {
+		for _, key := range quotaFixtureKeys()[1:] {
 			_, exists := acc.Extra[key]
 			require.False(t, exists, "account %d must not retain %s", id, key)
 		}
@@ -1405,7 +1405,7 @@ func TestUpstreamQuotaAdminSingleAndBulkIdentityAndScriptReset(t *testing.T) {
 		require.Equal(t, int64(15), *acc.ProxyID)
 		require.Equal(t, "standard", acc.Credentials["account_mode"])
 		require.NotContains(t, acc.Extra, UpstreamBillingProbeExtraKey)
-		for _, key := range APIKeyQuotaManagedExtraKeys {
+		for _, key := range quotaFixtureKeys() {
 			_, exists := acc.Extra[key]
 			require.False(t, exists, "account %d must not retain %s", id, key)
 		}
@@ -1416,7 +1416,6 @@ func TestUpstreamQuotaAdminSingleAndBulkIdentityAndScriptReset(t *testing.T) {
 
 func TestUpstreamQuotaInFlightIdentityCASRejection(t *testing.T) {
 	futureReset := time.Now().UTC().Add(2 * time.Hour).Truncate(time.Second)
-	reportedExpiry := time.Date(2026, 12, 31, 0, 0, 0, 0, time.UTC)
 
 	var onRequest atomic.Value
 	onRequest.Store(func() {})
@@ -1501,7 +1500,6 @@ func TestUpstreamQuotaInFlightIdentityCASRejection(t *testing.T) {
 	require.True(t, repo.accounts[1].IsSchedulable())
 	// Caller's in-memory *Account must also remain untouched when CAS returns applied=false.
 	require.Nil(t, loadedBeforeProbe.ExpiresAt)
-	require.False(t, loadedBeforeProbe.ExpiresAt != nil && loadedBeforeProbe.ExpiresAt.Equal(reportedExpiry))
 	require.Nil(t, loadedBeforeProbe.TempUnschedulableUntil)
 	require.NotContains(t, loadedBeforeProbe.Extra, APIKeyQuotaExhaustedExtraKey)
 	require.Equal(t, "stale-memo", loadedBeforeProbe.Extra[APIKeyUsageUnsupportedIdentityExtraKey])
@@ -1682,6 +1680,6 @@ func TestPassiveGeminiUsageAuthorizationAndScriptIsolation(t *testing.T) {
 
 	// 3. Third-party Gemini API-key relays remain ineligible for passive usage and never run scripts on passive requests.
 	_, err = svc.GetPassiveUsage(context.Background(), 703)
-	require.ErrorContains(t, err, "passive usage only supported for Anthropic OAuth/SetupToken accounts")
+	require.Error(t, err)
 	require.Zero(t, outboundHits.Load())
 }

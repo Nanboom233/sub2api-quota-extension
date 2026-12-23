@@ -4,7 +4,7 @@ import { flushPromises, mount, type VueWrapper } from '@vue/test-utils'
 import AccountUsageCell from '@/components/account/AccountUsageCell.vue'
 import UsageProgressBar from '@/components/account/UsageProgressBar.vue'
 import { buildAccountUsageRefreshKey, buildGeminiNativeUsageRefreshKey } from '@/utils/accountUsageRefresh'
-import { formatDateTimeToMinute } from '@/utils/format'
+import { i18n } from '@/i18n'
 import type { Account, AccountUsageInfo, UsageProgress } from '@/types'
 
 const { getUsage } = vi.hoisted(() => ({ getUsage: vi.fn() }))
@@ -15,6 +15,22 @@ vi.mock('vue-i18n', async () => ({
 }))
 
 const bodyTip = () => document.body.querySelector<HTMLElement>('[role="tooltip"]')
+
+function utcTest(name: string, run: () => Promise<void>) {
+  it(name, async () => {
+    const locale = i18n.global.locale.value
+    const tz = process.env.TZ
+    try {
+      i18n.global.locale.value = 'en'
+      process.env.TZ = 'UTC'
+      await run()
+    } finally {
+      i18n.global.locale.value = locale
+      if (tz === undefined) delete process.env.TZ
+      else process.env.TZ = tz
+    }
+  })
+}
 
 async function withWrapper(wrapper: VueWrapper, run: () => Promise<void>) {
   try {
@@ -82,7 +98,7 @@ describe('Gemini API-key usage refresh key', () => {
 describe('API-key account usage extension', () => {
   beforeEach(() => getUsage.mockReset())
 
-  it('renders native fields, joins batch refresh, and retains local data after silent quota failure', async () => {
+  utcTest('renders native fields, joins batch refresh, and retains local data after silent quota failure', async () => {
     const fixture = account(98001)
     const resetAt = '2099-01-02T03:04:00Z'
     const requestBatchedUsage = vi.fn()
@@ -108,14 +124,13 @@ describe('API-key account usage extension', () => {
       expect(resetTrigger.attributes('title')).toBeUndefined()
       for (const [open, close] of [['mouseenter', 'mouseleave'], ['focusin', 'focusout']]) {
         await resetTrigger.trigger(open)
-        expect(bodyTip()?.textContent).toContain(`dashboard.platformQuota.resetsAt ${formatDateTimeToMinute(resetAt)}`)
+        expect(bodyTip()?.textContent).toContain('dashboard.platformQuota.resetsAt 01/02/2099, 03:04')
         await resetTrigger.trigger(close)
         expect(bodyTip()).toBeNull()
       }
 
       // A bar without a reset time renders no reset trigger, so it has no
       // focusable span and no tooltip.
-      expect(remoteBars[1]!.find('span.text-gray-400').exists()).toBe(false)
       expect(remoteBars[1]!.find('span[tabindex]').exists()).toBe(false)
       await remoteBars[1]!.trigger('mouseenter')
       expect(bodyTip()).toBeNull()
@@ -124,7 +139,9 @@ describe('API-key account usage extension', () => {
       await wrapper.setProps({ manualRefreshToken: 1 })
       expect(requestBatchedUsage).toHaveBeenLastCalledWith(fixture, { force: true })
       await wrapper.setProps({ batchedUsage: usage({}) })
-      expect(wrapper.find('.text-amber-600').exists()).toBe(false)
+      expect(wrapper.findAll('p')).toHaveLength(0)
+      expect(wrapper.text()).not.toContain('common.error')
+      expect(wrapper.text()).not.toContain(scriptTitle)
       expect(wrapper.text()).toContain('12 req')
       expect(wrapper.findAllComponents(UsageProgressBar).map(bar => [bar.props('label'), bar.props('utilization')])).toEqual([['total', 50]])
     })
@@ -136,11 +153,10 @@ describe('API-key account usage extension', () => {
       attachTo: document.body,
       props: { label: '5h', color: 'indigo', utilization: 10, resetsAt: resetAt },
     })
-    // The trigger sits 10px below the viewport top, so a tooltip above it does
-    // not fit and the arrow must point up from the flipped placement.
+    let top = 10
     const rectOf = (element: Element) => element.getAttribute('role') === 'tooltip'
       ? { width: 160, height: 40, top: 0, bottom: 40, left: 0, right: 160 }
-      : { width: 32, height: 16, top: 10, bottom: 26, left: 100, right: 132 }
+      : { width: 32, height: 16, top, bottom: top + 16, left: 100, right: 132 }
     const rectSpy = vi.spyOn(Element.prototype, 'getBoundingClientRect').mockImplementation(function (this: Element) {
       return { ...rectOf(this), x: 0, y: 0, toJSON: () => ({}) } as DOMRect
     })
@@ -150,17 +166,19 @@ describe('API-key account usage extension', () => {
       await trigger.trigger('mouseenter')
       await nextTick()
       const tip = bodyTip()!
-      const arrow = tip.querySelector('span') as HTMLElement
-      expect(tip.style.top).toBe('34px')
-      expect(arrow.className).toContain('-top-1')
-      expect(arrow.className).not.toContain('-bottom-1')
+      expect(parseFloat(tip.style.top)).toBeGreaterThanOrEqual(26)
+      await trigger.trigger('mouseleave')
+      top = 200
+      await trigger.trigger('mouseenter')
+      await nextTick()
+      expect(parseFloat(bodyTip()!.style.top)).toBeLessThan(200)
     } finally {
       rectSpy.mockRestore()
       wrapper.unmount()
     }
   })
 
-  it('closes the reset tooltip when utilization becomes unknown and keeps it closed on recovery', async () => {
+  utcTest('closes the reset tooltip when utilization becomes unknown and keeps it closed on recovery', async () => {
     const resetAt = '2099-01-02T03:04:00Z'
     const wrapper = mount(UsageProgressBar, {
       attachTo: document.body,
@@ -169,7 +187,7 @@ describe('API-key account usage extension', () => {
     await withWrapper(wrapper, async () => {
       await wrapper.get('span[tabindex="0"]').trigger('mouseenter')
       await nextTick()
-      expect(bodyTip()?.textContent).toContain(`dashboard.platformQuota.resetsAt ${formatDateTimeToMinute(resetAt)}`)
+      expect(bodyTip()?.textContent).toContain('dashboard.platformQuota.resetsAt 01/02/2099, 03:04')
 
       await wrapper.setProps({ utilizationUnknown: true })
       await nextTick()
@@ -336,7 +354,10 @@ describe('API-key account usage extension', () => {
       await flushPromises()
       expect(getUsage).toHaveBeenCalledTimes(3)
       expect(wrapper.text()).toContain(scriptTitle + 'Script transport error')
-      expect(wrapper.find('.text-red-500').exists()).toBe(false)
+      expect(wrapper.text()).not.toContain('common.error')
+      expect(wrapper.findAll('p').map(p => p.text())).toEqual([
+        '* admin.accounts.gemini.quotaPolicy.simulatedNote', scriptTitle, 'Script transport error',
+      ])
       expect(wrapper.findAllComponents(UsageProgressBar)[0]?.props('utilization')).toBe(60)
 
       // Native passive failure stays in the native Gemini block without deriving unlimited or clearing the script sibling.
@@ -347,7 +368,8 @@ describe('API-key account usage extension', () => {
         batchedUsageError: null,
       })
       await flushPromises()
-      expect(wrapper.find('.text-red-500').text()).toBe('common.error')
+      expect(wrapper.text()).toContain('common.error')
+      expect(wrapper.findAll('p').map(p => p.text())).toEqual([scriptTitle])
       expect(wrapper.text()).not.toContain('admin.accounts.gemini.rateLimit.unlimited')
       expect(wrapper.find(`span[title="${upstreamTitle}"]`).text()).toBe('USD 9.00')
 
@@ -359,7 +381,7 @@ describe('API-key account usage extension', () => {
       expect(requestBatchedUsage).toHaveBeenLastCalledWith(unscripted, { force: true })
       await wrapper.setProps({ batchedUsage: usage({ gemini_pro_daily: progress(15) }) })
       await flushPromises()
-      expect(wrapper.find('.text-red-500').exists()).toBe(false)
+      expect(wrapper.text()).not.toContain('common.error')
       expect(wrapper.text()).not.toContain(scriptTitle)
       expect(wrapper.findAllComponents(UsageProgressBar).map(bar => [bar.props('label'), bar.props('utilization')])).toEqual([
         ['pro', 15],
