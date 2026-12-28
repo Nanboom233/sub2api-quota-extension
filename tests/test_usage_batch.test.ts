@@ -1,6 +1,6 @@
 import { afterEach, beforeEach, describe, expect, it, vi } from 'vitest'
 import { flushPromises, mount } from '@vue/test-utils'
-import { defineComponent } from 'vue'
+import { defineComponent, nextTick } from 'vue'
 import AccountsView from '@/views/admin/AccountsView.vue'
 import AccountUsageCell from '@/components/account/AccountUsageCell.vue'
 import type { Account, AccountUsageInfo } from '@/types'
@@ -162,6 +162,26 @@ describe('unified account batch usage refresh', () => {
       unchanged!.props('requestBatchedUsage')!(unchanged!.props('account'))
       await flushBatch()
       expect(getBatchUsage).toHaveBeenCalledTimes(2)
+    } finally { wrapper.unmount() }
+  })
+
+  it('keeps a saved API key edit forced when OAuth refreshes and a normal request follows', async () => {
+    const oauth: Account = { ...row(43), type: 'oauth', credentials: {}, extra: {} }
+    getBatchUsage.mockResolvedValue({ usage: { '42': usage(11), '43': usage(22) }, errors: {} })
+    const wrapper = mountView([row(42), oauth])
+    try {
+      await flushBatch()
+      getBatchUsage.mockClear()
+      const [keyCell, oauthCell] = wrapper.findAllComponents(AccountUsageCell)
+      const apiKey = keyCell!.props('account')
+      apiKey.updated_at = '2026-12-28T01:00:00Z'
+      oauthCell!.props('account').extra = { codex_usage_updated_at: '2026-12-28T01:00:00Z' }
+      await nextTick()
+      keyCell!.props('requestBatchedUsage')!(apiKey)
+      await flushBatch()
+      expect(getBatchUsage).toHaveBeenCalledTimes(2)
+      expect(getBatchUsage).toHaveBeenCalledWith([42], true)
+      expect(getBatchUsage).toHaveBeenCalledWith([43], false)
     } finally { wrapper.unmount() }
   })
 

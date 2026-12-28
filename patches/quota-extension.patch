@@ -1,5 +1,5 @@
 diff --git a/backend/cmd/server/wire_gen.go b/backend/cmd/server/wire_gen.go
-index 9591382..7077dab 100644
+index e6043ef..86a2f16 100644
 --- a/backend/cmd/server/wire_gen.go
 +++ b/backend/cmd/server/wire_gen.go
 @@ -208,7 +208,7 @@ func initializeApplication(buildInfo handler.BuildInfo) (*Application, error) {
@@ -179,12 +179,12 @@ index 0000000..314e892
 +	response.Success(c, usage)
 +}
 diff --git a/backend/internal/repository/account_repo.go b/backend/internal/repository/account_repo.go
-index fd0b226..326e21a 100644
+index 1d64c8c..8f65496 100644
 --- a/backend/internal/repository/account_repo.go
 +++ b/backend/internal/repository/account_repo.go
 @@ -66,11 +66,12 @@ var schedulerNeutralExtraKeyPrefixes = []string{
  }
-
+ 
  var schedulerNeutralExtraKeys = map[string]struct{}{
 -	"codex_usage_updated_at":     {},
 -	"codex_credits_snapshot":     {},
@@ -198,7 +198,7 @@ index fd0b226..326e21a 100644
 +	"session_window_utilization":                   {},
 +	service.APIKeyUsageUnsupportedIdentityExtraKey: {},
  }
-
+ 
  const postgresParameterBatchSize = 50000
 @@ -558,6 +559,10 @@ func (r *accountRepository) updateLockedAccount(
  			builder.SetNotes(*account.Notes)
@@ -248,7 +248,7 @@ index fd0b226..326e21a 100644
  	}
 @@ -736,6 +753,40 @@ func lockAndMergeAccountProbeExtra(
  	}
-
+ 
  	extra := copyJSONMap(normalizeJSONMap(account.Extra))
 +	if settings.MergeAPIKeyQuotaState {
 +		current := map[string]any{}
@@ -321,7 +321,7 @@ index fd0b226..326e21a 100644
  			updated_at = NOW()
  		WHERE id = $2 AND deleted_at IS NULL
  	`, string(payload), id)
-@@ -2915,6 +2978,14 @@ func (r *accountRepository) UpdateExtra(ctx context.Context, id int64, updates m
+@@ -2957,6 +3020,14 @@ func (r *accountRepository) UpdateExtra(ctx context.Context, id int64, updates m
  	if clearProbeSnapshot {
  		extraExpression = "(" + extraExpression + ") - 'upstream_billing_probe'"
  	}
@@ -336,10 +336,10 @@ index fd0b226..326e21a 100644
  	if service.ShouldEnsureCodexFingerprintSeedForExtraUpdates(updates) {
  		extraExpression = ensureCodexFingerprintSeedSQL(extraExpression)
  	}
-@@ -3172,6 +3243,272 @@ func codexVideoReadBridgeLegacyClearRequested(extra map[string]any) bool {
+@@ -3214,6 +3285,272 @@ func codexVideoReadBridgeLegacyClearRequested(extra map[string]any) bool {
  	return ok && value == nil
  }
-
+ 
 +func apiKeyQuotaClearKeys(extra map[string]any) []string {
 +	if len(extra) == 0 {
 +		return nil
@@ -609,7 +609,7 @@ index fd0b226..326e21a 100644
  func (r *accountRepository) BulkUpdate(ctx context.Context, ids []int64, updates service.AccountBulkUpdate) (int64, error) {
  	if len(ids) == 0 {
  		return 0, nil
-@@ -3320,10 +3657,12 @@ func (r *accountRepository) BulkUpdate(ctx context.Context, ids []int64, updates
+@@ -3362,10 +3699,12 @@ func (r *accountRepository) BulkUpdate(ctx context.Context, ids []int64, updates
  			extraExpression += " || $" + itoa(idx) + "::jsonb"
  			args = append(args, payload)
  			idx++
@@ -624,7 +624,7 @@ index fd0b226..326e21a 100644
  				extraExpression = "(" + extraExpression + ") - 'ollama_cloud_usage_snapshot'"
  			}
  			if codexVideoReadBridgeClearRequested(updates.Extra) {
-@@ -3333,6 +3672,14 @@ func (r *accountRepository) BulkUpdate(ctx context.Context, ids []int64, updates
+@@ -3375,6 +3714,14 @@ func (r *accountRepository) BulkUpdate(ctx context.Context, ids []int64, updates
  				extraExpression = "(" + extraExpression + ") - '" + service.CodexVideoReadBridgeLegacyExtraKey + "'"
  				extraExpression = "(CASE WHEN jsonb_typeof((" + extraExpression + ") -> 'openai') = 'object' THEN (" + extraExpression + ") || jsonb_build_object('openai', ((" + extraExpression + ") -> 'openai') - '" + service.CodexVideoReadBridgeExtraKey + "' - '" + service.CodexVideoReadBridgeLegacyExtraKey + "') ELSE (" + extraExpression + ") END)"
  			}
@@ -639,7 +639,7 @@ index fd0b226..326e21a 100644
  		}
  		eligibleAccount := "platform IN (" + ollamaCloudUsagePlatformsSQL + ") AND type = 'apikey'"
  		groupIdentityChanged := ""
-@@ -3402,6 +3749,14 @@ func (r *accountRepository) BulkUpdate(ctx context.Context, ids []int64, updates
+@@ -3444,6 +3791,14 @@ func (r *accountRepository) BulkUpdate(ctx context.Context, ids []int64, updates
  		}
  		setClauses = append(setClauses, "extra = "+extraExpression)
  	}
@@ -651,10 +651,10 @@ index fd0b226..326e21a 100644
 +			"temp_unschedulable_reason = CASE WHEN left(COALESCE(temp_unschedulable_reason, ''), 13) = 'apikey_quota_' THEN NULL ELSE temp_unschedulable_reason END",
 +		)
 +	}
-
+ 
  	if len(setClauses) == 0 {
  		return 0, nil
-@@ -3471,7 +3826,7 @@ func (r *accountRepository) BulkUpdate(ctx context.Context, ids []int64, updates
+@@ -3513,7 +3868,7 @@ func (r *accountRepository) BulkUpdate(ctx context.Context, ids []int64, updates
  		}
  	}
  	if rows > 0 && contextTx == nil {
@@ -663,7 +663,7 @@ index fd0b226..326e21a 100644
  		if updates.Status != nil && (*updates.Status == service.StatusError || *updates.Status == service.StatusDisabled) {
  			shouldSync = true
  		}
-@@ -4210,7 +4565,16 @@ func (r *accountRepository) ResetQuotaUsedAndClearRateLimitCooldown(ctx context.
+@@ -4252,7 +4607,16 @@ func (r *accountRepository) ResetQuotaUsedAndClearRateLimitCooldown(ctx context.
  		`UPDATE accounts SET extra = (
  			COALESCE(extra, '{}'::jsonb)
  			|| '{"quota_used": 0, "quota_daily_used": 0, "quota_weekly_used": 0}'::jsonb
@@ -681,7 +681,7 @@ index fd0b226..326e21a 100644
  		rate_limited_at = NULL, rate_limit_reset_at = NULL, updated_at = NOW()
  		WHERE id = $1 AND deleted_at IS NULL`,
  		id)
-@@ -4236,6 +4600,55 @@ func (r *accountRepository) ResetQuotaUsedAndClearRateLimitCooldown(ctx context.
+@@ -4278,6 +4642,55 @@ func (r *accountRepository) ResetQuotaUsedAndClearRateLimitCooldown(ctx context.
  // 仅当 proxy_fallback_origin_id IS NOT NULL 时执行更新；
  // 若影响行数为 0，则返回 ErrAccountNotInFallback（账号存在但不在 fallback 状态）。
  func (r *accountRepository) RevertProxyFallback(ctx context.Context, accountID int64) error {
@@ -737,7 +737,7 @@ index fd0b226..326e21a 100644
  	// Probe snapshots belong to the network identity; invalidate only on a real proxy change.
  	res, err := r.sql.ExecContext(ctx, `
  		UPDATE accounts SET
-@@ -4250,9 +4663,6 @@ func (r *accountRepository) RevertProxyFallback(ctx context.Context, accountID i
+@@ -4292,9 +4705,6 @@ func (r *accountRepository) RevertProxyFallback(ctx context.Context, accountID i
  	if n == 0 {
  		return service.ErrAccountNotInFallback
  	}
@@ -746,7 +746,7 @@ index fd0b226..326e21a 100644
 -	}
  	return nil
  }
-
+ 
 diff --git a/backend/internal/repository/account_repo_grok_managed_extra_test.go b/backend/internal/repository/account_repo_grok_managed_extra_test.go
 index cf4e36b..1d0cbb2 100644
 --- a/backend/internal/repository/account_repo_grok_managed_extra_test.go
@@ -839,7 +839,7 @@ index ecf5eb7..59a674a 100644
  	"github.com/Wei-Shaw/sub2api/internal/pkg/pagination"
  	"github.com/Wei-Shaw/sub2api/internal/service"
 +	"github.com/lib/pq"
-
+ 
  	entsql "entgo.io/ent/dialect/sql"
  )
 @@ -260,7 +261,43 @@ func invalidateProxyProbeSnapshots(ctx context.Context, exec sqlExecutor, proxyI
@@ -885,7 +885,7 @@ index ecf5eb7..59a674a 100644
 +	}
 +	return accountIDs, rows.Err()
  }
-
+ 
  func enqueueProxyProbeAccountChanges(ctx context.Context, exec sqlExecutor, accountIDs []int64) error {
 @@ -805,9 +842,20 @@ func (r *proxyRepository) sweepOneExpiredProxyOnExec(ctx context.Context, exec s
  	if err := rows.Close(); err != nil {
@@ -898,7 +898,7 @@ index ecf5eb7..59a674a 100644
 +	}
  	return accountIDs, nil
  }
-
+ 
 +func clearSwitchedProxyAPIKeyQuotaState(ctx context.Context, exec sqlExecutor, accountIDs []int64, target *int64) error {
 +	_, err := exec.ExecContext(ctx, clearProxyQuotaSQL+" AND proxy_id IS NOT DISTINCT FROM $2 AND id = ANY($3)",
 +		pq.Array(service.APIKeyQuotaManagedExtraKeys), target, pq.Array(accountIDs))
@@ -909,7 +909,7 @@ index ecf5eb7..59a674a 100644
  func (r *proxyRepository) CountExpired(ctx context.Context) (int64, error) {
  	var c int64
 diff --git a/backend/internal/repository/scheduler_cache.go b/backend/internal/repository/scheduler_cache.go
-index 7fcee62..87015df 100644
+index 51e95e6..9c09247 100644
 --- a/backend/internal/repository/scheduler_cache.go
 +++ b/backend/internal/repository/scheduler_cache.go
 @@ -1772,6 +1772,7 @@ func filterSchedulerExtra(extra map[string]any) map[string]any {
@@ -933,10 +933,10 @@ index 058d52f..c0bc122 100644
  		accounts.POST("/:id/clear-rate-limit", h.Admin.Account.ClearRateLimit)
  		accounts.POST("/:id/reset-quota", h.Admin.Account.ResetQuota)
 diff --git a/backend/internal/service/account.go b/backend/internal/service/account.go
-index fc171cd..a561189 100644
+index 01336ee..29a42f2 100644
 --- a/backend/internal/service/account.go
 +++ b/backend/internal/service/account.go
-@@ -3289,6 +3289,9 @@ func (a *Account) IsWeeklyQuotaPeriodExpired() bool {
+@@ -3311,6 +3311,9 @@ func (a *Account) IsWeeklyQuotaPeriodExpired() bool {
  
  // IsQuotaExceeded 检查 API Key 账号配额是否已超限（任一维度超限即返回 true）
  func (a *Account) IsQuotaExceeded() bool {
@@ -946,7 +946,7 @@ index fc171cd..a561189 100644
  	// 总额度
  	if limit := a.GetQuotaLimit(); limit > 0 && a.GetQuotaUsed() >= limit {
  		return true
-@@ -3322,6 +3325,38 @@ func (a *Account) IsQuotaExceeded() bool {
+@@ -3344,6 +3347,38 @@ func (a *Account) IsQuotaExceeded() bool {
  	return false
  }
  
@@ -1360,7 +1360,7 @@ index 0000000..ff7f96a
 +	return message
 +}
 diff --git a/backend/internal/service/account_scheduling_threshold_eval.go b/backend/internal/service/account_scheduling_threshold_eval.go
-index 5edc24a..91d766d 100644
+index 742fa2c..109d295 100644
 --- a/backend/internal/service/account_scheduling_threshold_eval.go
 +++ b/backend/internal/service/account_scheduling_threshold_eval.go
 @@ -66,6 +66,9 @@ func EvaluateAccountSchedulingThreshold(account *Account, thresholds map[string]
@@ -1373,7 +1373,7 @@ index 5edc24a..91d766d 100644
  	if winner == nil {
  		return decision
  	}
-@@ -449,6 +452,35 @@ func ollamaCloudThresholdCandidate(window *OllamaCloudUsageWindow, label string)
+@@ -461,6 +464,35 @@ func ollamaCloudThresholdCandidate(window *OllamaCloudUsageWindow, label string)
  	}
  }
  
@@ -1423,7 +1423,7 @@ index 08ed7f2..eb667a6 100644
  
  type AccountBillingSettingsRepository interface {
 diff --git a/backend/internal/service/account_test_service.go b/backend/internal/service/account_test_service.go
-index e8aed78..00e11a9 100644
+index 1076d8a..c63ffb0 100644
 --- a/backend/internal/service/account_test_service.go
 +++ b/backend/internal/service/account_test_service.go
 @@ -251,16 +251,20 @@ func NewAccountTestService(
@@ -1869,11 +1869,11 @@ index 0000000..08add1b
 +	return extraUpdates, latestResetAt
 +}
 diff --git a/backend/internal/service/account_usage_service.go b/backend/internal/service/account_usage_service.go
-index 7d0be43..2b370ba 100644
+index 3c67fab..d51baa3 100644
 --- a/backend/internal/service/account_usage_service.go
 +++ b/backend/internal/service/account_usage_service.go
-@@ -10,11 +10,13 @@ import (
- 	"log/slog"
+@@ -11,11 +11,13 @@ import (
+ 	"math"
  	"math/rand/v2"
  	"net/http"
 +	"net/url"
@@ -1886,7 +1886,7 @@ index 7d0be43..2b370ba 100644
  	"github.com/Wei-Shaw/sub2api/internal/pkg/adminaccess"
  	httppool "github.com/Wei-Shaw/sub2api/internal/pkg/httpclient"
  	openaipkg "github.com/Wei-Shaw/sub2api/internal/pkg/openai"
-@@ -255,6 +257,10 @@ type UsageInfo struct {
+@@ -264,6 +266,10 @@ type UsageInfo struct {
  	GrokLocalUsageMonthly  *WindowStats     `json:"grok_local_usage_monthly,omitempty"`
  	// ThirtyDay is the official monthly billing window (used/monthlyLimit %).
  	ThirtyDay   *UsageProgress      `json:"thirty_day,omitempty"`
@@ -1897,7 +1897,7 @@ index 7d0be43..2b370ba 100644
  	GrokBilling *xai.BillingSummary `json:"grok_billing,omitempty"`
  
  	// Antigravity 账号级信息
-@@ -354,6 +360,8 @@ type AccountUsageService struct {
+@@ -395,6 +401,8 @@ type AccountUsageService struct {
  	openAIQuotaService      *OpenAIQuotaService
  	cache                   *UsageCache
  	identityCache           IdentityCache
@@ -1906,7 +1906,7 @@ index 7d0be43..2b370ba 100644
  	tlsFPProfileService     *TLSFingerprintProfileService
  	agentIdentityTaskMu     sync.Mutex
  	agentIdentityWS         agentIdentityWSConnectionInvalidator
-@@ -404,6 +412,41 @@ func (s *AccountUsageService) getUsageForAccount(ctx context.Context, account *A
+@@ -445,6 +453,41 @@ func (s *AccountUsageService) getUsageForAccount(ctx context.Context, account *A
  	if err := scopedAccountAccess(ctx, s.accountRepo, account, "accounts.usage.read", true); err != nil {
  		return nil, err
  	}
@@ -1948,9 +1948,9 @@ index 7d0be43..2b370ba 100644
  	if account == nil {
  		return nil, fmt.Errorf("account is required")
  	}
-@@ -669,6 +712,19 @@ func (s *AccountUsageService) GetPassiveUsage(ctx context.Context, accountID int
+@@ -752,6 +795,19 @@ func (s *AccountUsageService) GetPassiveUsage(ctx context.Context, accountID int
  }
-
+ 
  func (s *AccountUsageService) getPassiveUsageForAccount(ctx context.Context, account *Account) (*UsageInfo, error) {
 +	if account != nil && account.Platform == PlatformGemini && account.Type == AccountTypeAPIKey && !account.IsGeminiThirdPartyAPIKey() {
 +		if err := scopedAccountAccess(ctx, s.accountRepo, account, "accounts.usage.read", true); err != nil {
@@ -2210,7 +2210,7 @@ index 46a898f..199f833 100644
  }
  
 diff --git a/backend/internal/service/wire.go b/backend/internal/service/wire.go
-index 97ca115..bb92d15 100644
+index a9f3c37..ee470b6 100644
 --- a/backend/internal/service/wire.go
 +++ b/backend/internal/service/wire.go
 @@ -239,6 +239,8 @@ func ProvideAccountUsageService(
@@ -2265,7 +2265,7 @@ index 799437e..5ff03c7 100644
    exchangeCode,
    refreshOpenAIToken,
 diff --git a/frontend/src/components/account/AccountUsageCell.vue b/frontend/src/components/account/AccountUsageCell.vue
-index 7bd8ead..1ad4839 100644
+index 2de2b73..5ef3205 100644
 --- a/frontend/src/components/account/AccountUsageCell.vue
 +++ b/frontend/src/components/account/AccountUsageCell.vue
 @@ -1,5 +1,9 @@
@@ -2279,8 +2279,8 @@ index 7bd8ead..1ad4839 100644
      <!-- Anthropic OAuth and Setup Token accounts: fetch real usage data -->
      <template
        v-if="
-@@ -516,7 +520,7 @@
-
+@@ -521,7 +525,7 @@
+ 
      <!-- Multi-protocol API-key providers (CN vendors, OpenCode, Command Code):
           coding-plan / subscription quota windows or balance -->
 -    <template v-else-if="isMultiProtocolApiKeyPlatform(account.platform)">
@@ -2288,7 +2288,7 @@ index 7bd8ead..1ad4839 100644
        <!-- 挂在 CN 平台下的 Ollama Cloud 账号（资格由后端下发 eligible）：用量由
             Ollama 用量窗口负责。这类账号不是国产厂商订阅，CN 的额度/余额探测端点由
             base_url 衍生，对 ollama.com 会被后端出站 URL 白名单拒绝，渲染出来只会
-@@ -524,6 +528,7 @@
+@@ -529,6 +533,7 @@
        <OllamaCloudUsageCell
          v-if="account.ollama_cloud_usage?.eligible"
          :account="account"
@@ -2296,7 +2296,7 @@ index 7bd8ead..1ad4839 100644
          @updated="handleOllamaCloudUsageUpdated"
        />
        <!-- 挂在 CN 平台下的 OpenCode Go 账号（资格由后端下发 eligible）：用量展示与
-@@ -544,7 +549,7 @@
+@@ -549,7 +554,7 @@
          <!-- 子单元格各自按 模式×平台 判定可见；两者都不可见时（智谱 payg 无公开
               余额端点、coding 探测也不适用）才回落到占位符。 -->
          <div
@@ -2305,16 +2305,16 @@ index 7bd8ead..1ad4839 100644
            class="text-xs text-gray-400"
            :title="t('admin.accounts.cnProviders.noBalanceEndpoint')"
          >-</div>
-@@ -554,7 +559,7 @@
+@@ -559,7 +564,7 @@
      </template>
-
+ 
      <!-- Gemini platform: show quota + local usage window -->
 -    <template v-else-if="account.platform === 'gemini'">
 +    <template v-else-if="showUsageWindows && account.platform === 'gemini'">
        <!-- Auth Type + Tier Badge (first line) -->
        <div v-if="geminiAuthTypeLabel" class="mb-1 flex items-center gap-1">
          <span
-@@ -655,15 +660,15 @@
+@@ -660,15 +665,15 @@
              color="purple"
            />
          </template>
@@ -2333,7 +2333,7 @@ index 7bd8ead..1ad4839 100644
          </div>
          <!-- Gemini: show daily usage bars when available -->
          <div v-else-if="geminiUsageAvailable" class="space-y-1">
-@@ -681,36 +686,32 @@
+@@ -686,36 +691,32 @@
            </p>
          </div>
          <!-- AI Studio Client OAuth: show unlimited flow (no usage tracking) -->
@@ -2347,14 +2347,14 @@ index 7bd8ead..1ad4839 100644
 +        >-</div>
        </div>
      </template>
-
+ 
 -    <!-- Other accounts: no usage window -->
 -    <template v-else>
 -      <div class="text-xs text-gray-400">-</div>
 -    </template>
 -  </div>
 +    <div v-else-if="showUsageWindows" class="text-xs text-gray-400">-</div>
-
+ 
 -  <!-- Non-OAuth/Setup-Token accounts -->
 -  <div ref="rootRef" v-else>
 -    <!-- Gemini API Key accounts: show quota info -->
@@ -2380,10 +2380,10 @@ index 7bd8ead..1ad4839 100644
          :account="account"
          @updated="handleOpenCodeGoUsageUpdated"
        />
-@@ -770,9 +771,31 @@
+@@ -775,9 +776,31 @@
          color="purple"
        />
-
+ 
 +      <div
 +        v-if="usesQuotaScript && loading"
 +        role="status"
@@ -2413,7 +2413,7 @@ index 7bd8ead..1ad4839 100644
          class="text-xs text-gray-400"
        >-</div>
      </div>
-@@ -784,13 +807,14 @@ import { ref, computed, onMounted, onBeforeUnmount, onUnmounted, watch } from 'v
+@@ -789,13 +812,14 @@ import { ref, computed, onMounted, onBeforeUnmount, onUnmounted, watch } from 'v
  import { useI18n } from 'vue-i18n'
  import { adminAPI } from '@/api/admin'
  import type { Account, AccountUsageInfo, GeminiCredentials, WindowStats } from '@/types'
@@ -2430,15 +2430,15 @@ index 7bd8ead..1ad4839 100644
  import ClaudeResetCreditsCell from './ClaudeResetCreditsCell.vue'
  import OpenAIQuotaResetCell from './OpenAIQuotaResetCell.vue'
  import GrokQuotaProbeCell from './GrokQuotaProbeCell.vue'
-@@ -804,7 +828,6 @@ import {
+@@ -809,7 +833,6 @@ import {
  } from './credentialsBuilder'
  import OpenCodeGoUsageCell from './OpenCodeGoUsageCell.vue'
-
+ 
 -// Module-level cache shared across all AccountUsageCell instances
  const _usageCache = new Map<number, { data: AccountUsageInfo; ts: number; refreshKey: string }>()
  const USAGE_CACHE_TTL = 5 * 60 * 1000 // 5 minutes
-
-@@ -845,8 +868,23 @@ const loading = ref(false)
+ 
+@@ -851,8 +874,23 @@ const loading = ref(false)
  const activeQueryLoading = ref(false)
  const error = ref<string | null>(null)
  const usageInfo = ref<AccountUsageInfo | null>(null)
@@ -2463,9 +2463,9 @@ index 7bd8ead..1ad4839 100644
  })
  const rootRef = ref<HTMLElement | null>(null)
  const isDesktopViewport = ref(
-@@ -889,6 +927,12 @@ const showUsageWindows = computed(() => {
+@@ -895,6 +933,12 @@ const showUsageWindows = computed(() => {
  })
-
+ 
  const shouldFetchUsage = computed(() => {
 +  if (usesQuotaScript.value) {
 +    return true
@@ -2476,10 +2476,10 @@ index 7bd8ead..1ad4839 100644
    if (props.account.platform === 'anthropic') {
      return props.account.type === 'oauth' || props.account.type === 'setup-token'
    }
-@@ -922,14 +966,32 @@ const showGeminiTodayStats = computed(() => {
+@@ -928,14 +972,32 @@ const showGeminiTodayStats = computed(() => {
    return isGeminiVertex.value
  })
-
+ 
 +const needsSeparateGeminiNativeUsage = computed(() =>
 +  usesQuotaScript.value &&
 +  props.account.platform === 'gemini' &&
@@ -2514,11 +2514,11 @@ index 7bd8ead..1ad4839 100644
 +    !!effectiveGeminiUsageInfo.value?.gemini_flash_minute
    )
  })
-
-@@ -968,13 +1030,7 @@ const openAISevenDayEstimatedTotalCost = computed(() =>
-
+ 
+@@ -974,13 +1036,7 @@ const openAISevenDayEstimatedTotalCost = computed(() =>
+ 
  const usageRefreshKey = computed(() => buildAccountUsageRefreshKey(props.account))
-
+ 
 -const shouldAutoLoadUsageOnMount = computed(() => {
 -  return shouldFetchUsage.value
 -})
@@ -2527,10 +2527,10 @@ index 7bd8ead..1ad4839 100644
 -  return shouldFetchUsage.value && !isDesktopViewport.value
 -})
 +const shouldLazyLoadOnMobile = computed(() => shouldFetchUsage.value && !isDesktopViewport.value)
-
+ 
  // Antigravity quota types (用于 API 返回的数据)
  interface AntigravityUsageResult {
-@@ -1281,8 +1337,8 @@ const geminiUsesSharedDaily = computed(() => {
+@@ -1287,8 +1343,8 @@ const geminiUsesSharedDaily = computed(() => {
    if (props.account.platform !== 'gemini') return false
    // Per requirement: Google One & GCP are shared RPD pools (no per-model breakdown).
    return (
@@ -2541,46 +2541,46 @@ index 7bd8ead..1ad4839 100644
      geminiOAuthType.value === 'google_one' ||
      isGeminiCodeAssist.value
    )
-@@ -1290,7 +1346,8 @@ const geminiUsesSharedDaily = computed(() => {
-
+@@ -1296,7 +1352,8 @@ const geminiUsesSharedDaily = computed(() => {
+ 
  const geminiUsageBars = computed(() => {
    if (props.account.platform !== 'gemini') return []
 -  if (!usageInfo.value) return []
 +  const nativeInfo = effectiveGeminiUsageInfo.value
 +  if (!nativeInfo) { return [] }
-
+ 
    const bars: Array<{
      key: string
-@@ -1302,7 +1359,7 @@ const geminiUsageBars = computed(() => {
+@@ -1308,7 +1365,7 @@ const geminiUsageBars = computed(() => {
    }> = []
-
+ 
    if (geminiUsesSharedDaily.value) {
 -    const sharedDaily = usageInfo.value.gemini_shared_daily
 +    const sharedDaily = nativeInfo.gemini_shared_daily
      if (sharedDaily) {
        bars.push({
          key: 'shared_daily',
-@@ -1316,7 +1373,7 @@ const geminiUsageBars = computed(() => {
+@@ -1322,7 +1379,7 @@ const geminiUsageBars = computed(() => {
      return bars
    }
-
+ 
 -  const pro = usageInfo.value.gemini_pro_daily
 +  const pro = nativeInfo.gemini_pro_daily
    if (pro) {
      bars.push({
        key: 'pro_daily',
-@@ -1328,7 +1385,7 @@ const geminiUsageBars = computed(() => {
+@@ -1334,7 +1391,7 @@ const geminiUsageBars = computed(() => {
        })
    }
-
+ 
 -  const flash = usageInfo.value.gemini_flash_daily
 +  const flash = nativeInfo.gemini_flash_daily
    if (flash) {
      bars.push({
        key: 'flash_daily',
-@@ -1575,8 +1632,9 @@ const isAnthropicOAuthOrSetupToken = computed(() => {
+@@ -1581,8 +1638,9 @@ const isAnthropicOAuthOrSetupToken = computed(() => {
  })
-
+ 
  const requestParentBatchUsage = (options?: { force?: boolean }) => {
 -  if (!isBatchManaged.value || !shouldFetchUsage.value) return
 -  props.requestBatchedUsage?.(props.account, options)
@@ -2588,11 +2588,11 @@ index 7bd8ead..1ad4839 100644
 +    props.requestBatchedUsage?.(props.account, options)
 +  }
  }
-
+ 
  const syncManagedUsageState = () => {
-@@ -1587,12 +1645,18 @@ const syncManagedUsageState = () => {
+@@ -1593,12 +1651,18 @@ const syncManagedUsageState = () => {
  }
-
+ 
  const loadUsage = async (options?: { source?: 'passive' | 'active'; bypassCache?: boolean }) => {
 -  if (!shouldFetchUsage.value) return
 +  pendingAutoLoad.value = false
@@ -2604,13 +2604,13 @@ index 7bd8ead..1ad4839 100644
      requestParentBatchUsage({ force: options?.bypassCache === true })
      return
    }
-
+ 
 +  const accountID = props.account.id
 +  const currentRequest = ++usageRequest
    // Check cache
    if (!options?.bypassCache) {
      const cached = _usageCache.get(props.account.id)
-@@ -1606,31 +1670,79 @@ const loadUsage = async (options?: { source?: 'passive' | 'active'; bypassCache?
+@@ -1612,31 +1676,79 @@ const loadUsage = async (options?: { source?: 'passive' | 'active'; bypassCache?
    loading.value = true
    error.value = null
    const refreshKey = usageRefreshKey.value
@@ -2645,7 +2645,7 @@ index 7bd8ead..1ad4839 100644
 +    }
    }
  }
-
+ 
 +const loadGeminiNativeUsage = async (force = false) => {
 +  const accountID = props.account.id
 +  const refreshKey = geminiNativeRefreshKey.value
@@ -2702,7 +2702,7 @@ index 7bd8ead..1ad4839 100644
    loadUsage({ source }).catch((e) => {
      console.error('Failed to load deferred usage:', e)
    })
-@@ -1683,12 +1795,12 @@ const loadActiveUsage = async () => {
+@@ -1689,12 +1801,12 @@ const loadActiveUsage = async () => {
    error.value = null
    try {
      const result = await adminAPI.accounts.getUsage(accountID, 'active', true)
@@ -2717,10 +2717,10 @@ index 7bd8ead..1ad4839 100644
        error.value = t('common.error')
        console.error('Failed to load active usage:', e)
      }
-@@ -1750,6 +1862,14 @@ const hasApiKeyQuota = computed(() => {
+@@ -1756,6 +1868,14 @@ const hasApiKeyQuota = computed(() => {
    )
  })
-
+ 
 +const hasScriptOrLocalVisible = computed(() =>
 +  Boolean(props.todayStats) || props.todayStatsLoading || hasApiKeyQuota.value ||
 +  (usesQuotaScript.value && (hasUpstreamUsage.value || loading.value))
@@ -2732,10 +2732,10 @@ index 7bd8ead..1ad4839 100644
  const quotaDailyBar = computed((): QuotaBarInfo | null => {
    const limit = props.account.quota_daily_limit ?? 0
    if (limit <= 0) return null
-@@ -1816,13 +1936,14 @@ onMounted(() => {
+@@ -1822,13 +1942,14 @@ onMounted(() => {
      }
    }
-
+ 
 +  requestGeminiNativeAutoLoad()
 +
    if (isBatchManaged.value) {
@@ -2743,14 +2743,14 @@ index 7bd8ead..1ad4839 100644
      requestParentBatchUsage()
      return
    }
-
+ 
 -  if (!shouldAutoLoadUsageOnMount.value) return
    const source = isAnthropicOAuthOrSetupToken.value ? 'passive' : undefined
    requestAutoLoad(source)
  })
-@@ -1860,8 +1981,25 @@ watch(
+@@ -1866,8 +1987,25 @@ watch(
  )
-
+ 
  watch(usageRefreshKey, (nextKey, prevKey) => {
 -  if (!prevKey || nextKey === prevKey) return
 -  if (!shouldFetchUsage.value) return
@@ -2773,13 +2773,13 @@ index 7bd8ead..1ad4839 100644
 +  if (!shouldFetchUsage.value) {
 +    return
 +  }
-
+ 
    if (isBatchManaged.value) {
-     requestParentBatchUsage(props.account.platform === 'openai' ? { force: true } : undefined)
-@@ -1872,11 +2010,26 @@ watch(usageRefreshKey, (nextKey, prevKey) => {
+     requestParentBatchUsage()
+@@ -1878,11 +2016,26 @@ watch(usageRefreshKey, (nextKey, prevKey) => {
    requestAutoLoad(isAnthropicOAuthOrSetupToken.value ? 'passive' : undefined)
  })
-
+ 
 +watch(geminiNativeRefreshKey, (key) => {
 +  geminiNativeRequest++
 +  pendingGeminiNativeAutoLoad.value = false
@@ -2802,11 +2802,11 @@ index 7bd8ead..1ad4839 100644
 +    if (needsSeparateGeminiNativeUsage.value) {
 +      void loadGeminiNativeUsage(true)
 +    }
-
+ 
      if (isBatchManaged.value) {
        requestParentBatchUsage({ force: true })
 diff --git a/frontend/src/components/account/CreateAccountModal.vue b/frontend/src/components/account/CreateAccountModal.vue
-index 32043b2..c76a3d7 100644
+index 6378a12..357399d 100644
 --- a/frontend/src/components/account/CreateAccountModal.vue
 +++ b/frontend/src/components/account/CreateAccountModal.vue
 @@ -3388,6 +3388,13 @@
@@ -2820,10 +2820,10 @@ index 32043b2..c76a3d7 100644
 +        :active="show"
 +      />
 +
-       <div class="grid grid-cols-2 gap-4 lg:grid-cols-4">
+       <div class="grid grid-cols-1 gap-4 sm:grid-cols-2 lg:grid-cols-4">
          <div>
            <label class="input-label">{{ t('admin.accounts.concurrency') }}</label>
-@@ -4424,6 +4431,7 @@ import {
+@@ -4456,6 +4463,7 @@ import {
    applyOpenAIImageSizeTiersToExtra,
    type OpenAIImageSizeTier
  } from '@/components/account/openaiImageSizeTiers'
@@ -2831,7 +2831,7 @@ index 32043b2..c76a3d7 100644
  import PlatformIcon from '@/components/common/PlatformIcon.vue'
  import Icon from '@/components/icons/Icon.vue'
  import ProxySelector from '@/components/common/ProxySelector.vue'
-@@ -4523,6 +4531,7 @@ const oauthStepTitle = computed(() => {
+@@ -4563,6 +4571,7 @@ const oauthStepTitle = computed(() => {
  // Platform-specific hints for API Key type
  // 上游ID：直接上游声明请求标识的响应头名，留空不记录。
  const upstreamRequestIdHeader = ref('')
@@ -2839,7 +2839,7 @@ index 32043b2..c76a3d7 100644
  const withUpstreamRequestIdHeader = <T extends Record<string, unknown> | undefined>(extra: T): T | Record<string, unknown> => {
    const name = upstreamRequestIdHeader.value.trim()
    if (!name) return extra
-@@ -6012,6 +6021,7 @@ const resetForm = () => {
+@@ -6066,6 +6075,7 @@ const resetForm = () => {
    apiKeyBaseUrl.value = 'https://api.anthropic.com'
    apiKeyValue.value = ''
    upstreamRequestIdHeader.value = ''
@@ -2847,7 +2847,7 @@ index 32043b2..c76a3d7 100644
    upstreamBillingAutoProbeEnabled.value = true
    upstreamGroupSyncEnabled.value = false
    createSchedulingThresholdOverrideEnabled.value = false
-@@ -6260,7 +6270,25 @@ const buildAnthropicExtra = (base?: Record<string, unknown>): Record<string, unk
+@@ -6324,7 +6334,25 @@ const buildAnthropicExtra = (base?: Record<string, unknown>): Record<string, unk
  }
  
  // Helper function to create account with mixed channel warning handling
@@ -2874,10 +2874,10 @@ index 32043b2..c76a3d7 100644
      await submitCreateAccount(payload)
    })
 diff --git a/frontend/src/components/account/EditAccountModal.vue b/frontend/src/components/account/EditAccountModal.vue
-index 387cc4e..37fa4da 100644
+index 8ef3208..f9c5c3c 100644
 --- a/frontend/src/components/account/EditAccountModal.vue
 +++ b/frontend/src/components/account/EditAccountModal.vue
-@@ -1960,6 +1960,13 @@
+@@ -1927,6 +1927,13 @@
          :type="account.type"
        />
  
@@ -2888,18 +2888,18 @@ index 387cc4e..37fa4da 100644
 +        :active="show"
 +      />
 +
-       <div class="grid grid-cols-2 gap-4 lg:grid-cols-4">
+       <div class="grid grid-cols-1 gap-4 sm:grid-cols-2 lg:grid-cols-4">
          <div>
            <label class="input-label">{{ t('admin.accounts.concurrency') }}</label>
-@@ -3614,6 +3621,7 @@ import {
-   readOpenAIImageSizeTiers,
-   type OpenAIImageSizeTier
- } from '@/components/account/openaiImageSizeTiers'
+@@ -3654,6 +3661,7 @@ import {
+   resolvePositiveIntInput,
+   type NumericInputValue
+ } from '@/utils/numberInput'
 +import QuotaScriptEditor from '@/components/account/QuotaScriptEditor.vue'
- import Toggle from '@/components/common/Toggle.vue'
  import Icon from '@/components/icons/Icon.vue'
  import ProxySelector from '@/components/common/ProxySelector.vue'
-@@ -4321,6 +4329,9 @@ const upstreamBillingRateSyncEnabled = ref(false)
+ import ProxyAdBanner from '@/components/common/ProxyAdBanner.vue'
+@@ -4360,6 +4368,9 @@ const upstreamBillingRateSyncEnabled = ref(false)
  const mixedScheduling = ref(false) // For antigravity accounts: enable mixed scheduling
  // 上游ID：直接上游声明请求标识的响应头名，留空不记录。
  const upstreamRequestIdHeader = ref('')
@@ -2909,7 +2909,7 @@ index 387cc4e..37fa4da 100644
  const readUpstreamRequestIdHeader = (extra: unknown): string => {
    const value = (extra as Record<string, unknown> | undefined)?.upstream_request_id_header
    return typeof value === 'string' ? value : ''
-@@ -4946,6 +4957,7 @@ const syncFormFromAccount = (newAccount: Account | null) => {
+@@ -5005,6 +5016,7 @@ const syncFormFromAccount = (newAccount: Account | null) => {
  	mixedScheduling.value = extra?.mixed_scheduling === true
  	allowOverages.value = extra?.allow_overages === true
  	upstreamRequestIdHeader.value = readUpstreamRequestIdHeader(extra)
@@ -2917,7 +2917,7 @@ index 387cc4e..37fa4da 100644
  	openAIImagesUrlToB64JsonEnabled.value = extra?.images_url_to_b64_json === true
  	openAIImageSizeTiers.value = readOpenAIImageSizeTiers(extra)
  	autoPause5hThreshold.value = typeof extra?.auto_pause_5h_threshold === 'number' ? extra.auto_pause_5h_threshold * 100 : null
-@@ -6865,6 +6877,13 @@ const handleSubmit = async () => {
+@@ -6944,6 +6956,13 @@ const handleSubmit = async () => {
        updatePayload.extra = newExtra
      }
  
@@ -2931,7 +2931,7 @@ index 387cc4e..37fa4da 100644
      if (
        updatePayload.extra &&
        typeof updatePayload.extra === 'object' &&
-@@ -6911,4 +6930,12 @@ const handleMixedChannelConfirm = async () => {
+@@ -6990,4 +7009,12 @@ const handleMixedChannelConfirm = async () => {
  const handleMixedChannelCancel = () => {
    clearMixedChannelDialog()
  }
@@ -2955,12 +2955,12 @@ index 3a7354a..813bd5e 100644
 -  <span v-else class="text-sm text-gray-400 dark:text-dark-500">-</span>
 +  <span v-else-if="!hideEmptyPlaceholder" class="text-sm text-gray-400 dark:text-dark-500">-</span>
  </template>
-
+ 
  <script setup lang="ts">
 @@ -91,7 +91,10 @@ import { adminAPI } from '@/api/admin'
  import type { Account, OllamaCloudUsageState } from '@/types'
  import UsageProgressBar from './UsageProgressBar.vue'
-
+ 
 -const props = defineProps<{ account: Account }>()
 +const props = withDefaults(
 +  defineProps<{ account: Account; hideEmptyPlaceholder?: boolean }>(),
@@ -3238,7 +3238,7 @@ index 12e9643..e80914c 100644
  const formatRequests = computed(() => {
    if (!props.windowStats) return ''
 diff --git a/frontend/src/components/account/__tests__/AccountUsageCell.spec.ts b/frontend/src/components/account/__tests__/AccountUsageCell.spec.ts
-index ddbb2b4..e2911f0 100644
+index c2b2892..e728718 100644
 --- a/frontend/src/components/account/__tests__/AccountUsageCell.spec.ts
 +++ b/frontend/src/components/account/__tests__/AccountUsageCell.spec.ts
 @@ -194,7 +194,7 @@ describe('AccountUsageCell', () => {
@@ -3260,7 +3260,7 @@ index ddbb2b4..e2911f0 100644
      const requestBatchedUsage = vi.fn()
      const relayAccount = (baseUrl: string) => makeAccount({
        id: 98230,
-@@ -2374,7 +2375,7 @@ describe('AccountUsageCell', () => {
+@@ -2388,7 +2389,7 @@ describe('AccountUsageCell', () => {
      expect(text).not.toContain('admin.accounts.gemini.quotaPolicy.title')
      expect(text).not.toContain('admin.accounts.gemini.quotaPolicy.simulatedNote')
      expect(text).not.toContain('admin.accounts.gemini.rateLimit.unlimited')
@@ -3270,7 +3270,7 @@ index ddbb2b4..e2911f0 100644
  
    it('Gemini 官方 API Key 保留 AI Studio 等级与模拟配额', async () => {
 diff --git a/frontend/src/i18n/locales/en/admin/accounts.ts b/frontend/src/i18n/locales/en/admin/accounts.ts
-index e4361ba..19fbd2e 100644
+index e2c1f71..3596d14 100644
 --- a/frontend/src/i18n/locales/en/admin/accounts.ts
 +++ b/frontend/src/i18n/locales/en/admin/accounts.ts
 @@ -3,6 +3,11 @@ export default {
@@ -3285,7 +3285,7 @@ index e4361ba..19fbd2e 100644
        autoRefresh: 'Auto Refresh',
        enableAutoRefresh: 'Enable auto refresh',
        refreshInterval5s: '5 seconds',
-@@ -1786,6 +1791,7 @@ export default {
+@@ -1790,6 +1795,7 @@ export default {
          noData: 'No usage data available for this account'
        },
        usageWindow: {
@@ -3294,7 +3294,7 @@ index e4361ba..19fbd2e 100644
          statsTitleDaily: 'Daily Usage Statistics',
          geminiProDaily: 'Pro',
 diff --git a/frontend/src/i18n/locales/zh/admin/accounts.ts b/frontend/src/i18n/locales/zh/admin/accounts.ts
-index f72afa9..8e3ecb0 100644
+index 083abf3..3dd7b14 100644
 --- a/frontend/src/i18n/locales/zh/admin/accounts.ts
 +++ b/frontend/src/i18n/locales/zh/admin/accounts.ts
 @@ -3,6 +3,11 @@ export default {
@@ -3318,10 +3318,10 @@ index f72afa9..8e3ecb0 100644
          statsTitleDaily: '每日用量统计',
          geminiProDaily: 'Pro',
 diff --git a/frontend/src/types/index.ts b/frontend/src/types/index.ts
-index 5a5dae6..9dace1d 100644
+index 8e215c9..012a69b 100644
 --- a/frontend/src/types/index.ts
 +++ b/frontend/src/types/index.ts
-@@ -1531,6 +1531,10 @@ export interface AccountUsageInfo {
+@@ -1535,6 +1535,10 @@ export interface AccountUsageInfo {
    seven_day_sonnet: UsageProgress | null
    seven_day_fable?: UsageProgress | null
    thirty_day?: UsageProgress | null
@@ -3339,7 +3339,7 @@ index be01b6b..c9b3a67 100644
 @@ -29,6 +29,9 @@ const isNonBlankString = (value: unknown): value is string => (
    typeof value === 'string' && value.trim().length > 0
  )
-
+ 
 +export const hasQuotaScript = (account: Pick<Account, 'type' | 'extra'>): boolean =>
 +  account.type === 'apikey' && isNonBlankString(account.extra?.quota_script)
 +
@@ -3349,7 +3349,7 @@ index be01b6b..c9b3a67 100644
 @@ -70,37 +73,77 @@ export const buildGrokUsageRefreshKey = (account: Pick<Account, 'platform' | 'ex
    ].join('|')
  }
-
+ 
 -export const buildAccountUsageRefreshKey = (account: Pick<Account, 'id' | 'platform' | 'type' | 'updated_at' | 'last_used_at' | 'rate_limit_reset_at' | 'session_window_start' | 'session_window_end' | 'session_window_status' | 'credentials' | 'extra'>): string => {
 -  if (account.platform === 'openai') return buildOpenAIUsageRefreshKey(account)
 -
@@ -3362,7 +3362,7 @@ index be01b6b..c9b3a67 100644
 +  if (account.platform !== 'gemini') {
 +    return ''
 +  }
-
+ 
    const credentials = account.credentials ?? {}
 -  const extra = account.extra ?? {}
    return serializeSnapshotRefreshValue([
@@ -3449,7 +3449,7 @@ index be01b6b..c9b3a67 100644
 +  return nativeRefreshKey
 +}
 diff --git a/frontend/src/views/admin/AccountsView.vue b/frontend/src/views/admin/AccountsView.vue
-index 329d1fa..7f8f19b 100644
+index 3080a76..cabcf7c 100644
 --- a/frontend/src/views/admin/AccountsView.vue
 +++ b/frontend/src/views/admin/AccountsView.vue
 @@ -337,7 +337,7 @@
@@ -3478,19 +3478,27 @@ index 329d1fa..7f8f19b 100644
  import { formatDateTime, formatRelativeTime } from '@/utils/format'
  import { proxyExpiryBadgeClass, proxyExpiryLabelKey } from '@/utils/proxyExpiry'
  import { extractApiErrorMessage } from '@/utils/apiError'
-@@ -808,6 +809,8 @@ const buildDefaultTodayStats = (): WindowStats => ({
+@@ -798,6 +799,7 @@ const pendingUsageBatchIds = new Set<number>()
+ const pendingForcedUsageBatchIds = new Set<number>()
+ let usageBatchFlushTimer: ReturnType<typeof setTimeout> | null = null
+ let usageBatchRequestToken = 0
++let isAccountsViewMounted = true
+ 
+ const buildDefaultTodayStats = (): WindowStats => ({
+   requests: 0,
+@@ -808,6 +810,8 @@ const buildDefaultTodayStats = (): WindowStats => ({
  })
-
+ 
  const accountSupportsBatchUsage = (account: Account) => {
 +  if (hasQuotaScript(account)) return true
 +  if (account.type === 'apikey' && account.credentials?.base_url && !isMultiProtocolApiKeyPlatform(account.platform)) return true
    if (account.platform === 'anthropic') {
      return account.type === 'oauth' || account.type === 'setup-token'
    }
-@@ -837,9 +840,12 @@ const setUsageBatchState = (accountID: number, usage: AccountUsageInfo | null, e
+@@ -837,9 +841,12 @@ const setUsageBatchState = (accountID: number, usage: AccountUsageInfo | null, e
    }
  }
-
+ 
 -const handleAccountUsageLoaded = (accountID: number, usage: AccountUsageInfo) => {
 -  if (usageBatchByAccountId.value[String(accountID)] === usage) return
 -  setUsageBatchState(accountID, usage, null)
@@ -3501,9 +3509,17 @@ index 329d1fa..7f8f19b 100644
 +  usageBatchCache.set(account.id, { data: usage, ts: Date.now(), refreshKey: buildAccountUsageRefreshKey(account) })
 +  setUsageBatchState(account.id, usage, null)
  }
-
- const flushQueuedUsageBatch = async () => {
-@@ -872,6 +878,8 @@ const flushQueuedUsageBatch = async () => {
+ 
+ const flushUsageBatchGroup = async (
+@@ -856,6 +863,7 @@ const flushUsageBatchGroup = async (
+ 
+   try {
+     const result = await adminAPI.accounts.getBatchUsage(accountIDs, force)
++    if (!isAccountsViewMounted) return
+ 
+     const usageMap = result.usage ?? {}
+     const errorMap = result.errors ?? {}
+@@ -869,6 +877,8 @@ const flushUsageBatchGroup = async (
        if ((usageBatchRequestTokenByAccountId.value[key] ?? 0) !== requestTokensByAccount[key]) {
          continue
        }
@@ -3512,7 +3528,15 @@ index 329d1fa..7f8f19b 100644
        const usage = usageMap[key] ?? null
        nextUsage[key] = usage
        nextErrors[key] = errorMap[key] ?? null
-@@ -894,6 +902,8 @@ const flushQueuedUsageBatch = async () => {
+@@ -884,6 +894,7 @@ const flushUsageBatchGroup = async (
+     usageBatchErrorByAccountId.value = nextErrors
+     usageBatchLoadingByAccountId.value = nextLoading
+   } catch (error) {
++    if (!isAccountsViewMounted) return
+     const nextErrors = { ...usageBatchErrorByAccountId.value }
+     const nextLoading = { ...usageBatchLoadingByAccountId.value }
+     for (const accountID of accountIDs) {
+@@ -891,6 +902,8 @@ const flushUsageBatchGroup = async (
        if ((usageBatchRequestTokenByAccountId.value[key] ?? 0) !== requestTokensByAccount[key]) {
          continue
        }
@@ -3521,51 +3545,45 @@ index 329d1fa..7f8f19b 100644
        nextErrors[key] = 'Failed'
        nextLoading[key] = false
      }
-@@ -904,34 +914,35 @@ const flushQueuedUsageBatch = async () => {
+@@ -919,38 +932,37 @@ const flushQueuedUsageBatch = async () => {
  }
-
+ 
  const queueBatchedUsage = (account: Account, options?: { force?: boolean }) => {
 -  if (!isDesktopViewport.value) return
 -  if (!accountSupportsBatchUsage(account)) return
 -
-+  const id = account.id
-+  const key = String(id)
-+  const cached = usageBatchCache.get(id)
-+  const currentKey = buildAccountUsageRefreshKey(account)
    const force = options?.force === true
 -  const cacheKey = account.id
 -  const key = String(cacheKey)
 -
 -  if (force) {
 -    usageBatchCache.delete(cacheKey)
--  } else {
+-  } else if (!pendingForcedUsageBatchIds.has(cacheKey)) {
 -    const cached = usageBatchCache.get(cacheKey)
 -    if (cached && cached.refreshKey === buildAccountUsageRefreshKey(account) && Date.now() - cached.ts < USAGE_BATCH_CACHE_TTL) {
 -      setUsageBatchState(cacheKey, cached.data, null)
 -      setUsageBatchLoading(cacheKey, false)
-+  const invalid = !cached || cached.refreshKey !== currentKey
-+  if (invalid) {
-+    usageBatchCache.delete(id)
-+    setUsageBatchState(id, null, null)
-+    setUsageBatchLoading(id, false)
-+    usageBatchRequestTokenByAccountId.value[key] = ++usageBatchRequestToken
-+    pendingUsageBatchIds.delete(id)
-+  } else if (force) {
-+    cached.ts = 0
++  const key = String(account.id)
++  const refreshKey = buildAccountUsageRefreshKey(account)
++  let cached = usageBatchCache.get(account.id)
++  const eligible = isDesktopViewport.value && accountSupportsBatchUsage(account)
++  const invalidate = !eligible || (cached && cached.refreshKey !== refreshKey)
++
++  if (invalidate || force) pendingUsageBatchIds.delete(account.id)
++  if (invalidate) {
++    usageBatchCache.delete(account.id)
++    cached = undefined
++    pendingForcedUsageBatchIds.delete(account.id)
 +  }
-+  if (!isDesktopViewport.value || !accountSupportsBatchUsage(account)) {
-+    return
-+  }
-+  if (!invalid) {
++  if (cached) {
 +    if (!force && Date.now() - cached.ts < USAGE_BATCH_CACHE_TTL) {
-+      setUsageBatchState(id, cached.data, null)
-+      setUsageBatchLoading(id, false)
++      setUsageBatchState(account.id, cached.data, null)
++      setUsageBatchLoading(account.id, false)
        return
      }
-+    usageBatchErrorByAccountId.value[key] = null
-+    usageBatchRequestTokenByAccountId.value[key] = ++usageBatchRequestToken
++    if (force) cached.ts = 0
    }
--
+ 
 -  usageBatchErrorByAccountId.value = {
 -    ...usageBatchErrorByAccountId.value,
 -    [key]: null
@@ -3575,9 +3593,27 @@ index 329d1fa..7f8f19b 100644
 -    [key]: ++usageBatchRequestToken
 -  }
 -  setUsageBatchLoading(cacheKey, true)
--  pendingUsageBatchIds.add(cacheKey)
-+  setUsageBatchLoading(id, true)
-+  pendingUsageBatchIds.add(id)
-   queuedUsageBatchForce = queuedUsageBatchForce || force
-
++  usageBatchRequestTokenByAccountId.value[key] = ++usageBatchRequestToken
++  setUsageBatchState(account.id, cached ? cached.data : null, null)
++  setUsageBatchLoading(account.id, eligible)
++  if (!eligible) return
++
+   if (force) {
+-    pendingUsageBatchIds.delete(cacheKey)
+-    pendingForcedUsageBatchIds.add(cacheKey)
+-  } else if (!pendingForcedUsageBatchIds.has(cacheKey)) {
+-    pendingUsageBatchIds.add(cacheKey)
++    pendingForcedUsageBatchIds.add(account.id)
++  } else if (!pendingForcedUsageBatchIds.has(account.id)) {
++    pendingUsageBatchIds.add(account.id)
+   }
+ 
    if (usageBatchFlushTimer !== null) return
+@@ -2697,6 +2709,7 @@ onMounted(async () => {
+ })
+ 
+ onUnmounted(() => {
++  isAccountsViewMounted = false
+   upstreamBillingRateAbortController?.abort()
+   if (usageBatchFlushTimer !== null) {
+     clearTimeout(usageBatchFlushTimer)
